@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
@@ -9,7 +10,27 @@ SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 
 def get_drive_service():
-    raw_json = os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"]
+    client_id = (os.environ.get("GDRIVE_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("GDRIVE_CLIENT_SECRET") or "").strip()
+    refresh_token = (os.environ.get("GDRIVE_REFRESH_TOKEN") or "").strip()
+
+    if client_id and client_secret and refresh_token:
+        creds = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=SCOPES,
+        )
+        return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+    raw_json = (os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON") or "").strip()
+    if not raw_json:
+        raise RuntimeError(
+            "Configure GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET e GDRIVE_REFRESH_TOKEN "
+            "(ou GDRIVE_SERVICE_ACCOUNT_JSON)."
+        )
     info = json.loads(raw_json)
     creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
