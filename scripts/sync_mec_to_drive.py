@@ -75,9 +75,9 @@ def main() -> None:
         raw_base = f"https://{raw_base}"
     base_url = raw_base.rstrip("/")
 
-    token = os.environ["MEC_AUTH_TOKEN"]
-    mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"]
-    books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"]
+    token = os.environ["MEC_AUTH_TOKEN"].strip()
+    mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"].strip()
+    books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"].strip()
 
     drive_service = get_drive_service()
     rental = fetch_active_rental(base_url, token)
