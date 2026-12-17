@@ -25,6 +25,9 @@ jobs:
         env:
           MEC_BASE_URL: ${{ secrets.MEC_BASE_URL }}
           MEC_AUTH_TOKEN: ${{ secrets.MEC_AUTH_TOKEN }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
           GDRIVE_MEC_FOLDER_ID: ${{ secrets.GDRIVE_MEC_FOLDER_ID }}
           GDRIVE_BOOKS_FOLDER_ID: ${{ secrets.GDRIVE_BOOKS_FOLDER_ID }}
