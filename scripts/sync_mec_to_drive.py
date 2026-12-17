@@ -303,4 +303,15 @@ def main() -> None:
     print(f"Resumo do manifesto: spine={len(spine_items)}, resources={len(resource_items)}, toc={len(toc_entries)}")
     if spine_items:
         first_blob = files_in_oebps.get(spine_items[0][1], b"")
-        print(f"Primeiro capítulo ({spine_items[0][1]}):
+        print(f"Primeiro capítulo ({spine_items[0][1]}): {len(first_blob)} bytes")
+
+    safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
+    epub_path = Path("build") / f"{safe_filename}.epub"
+    write_epub(epub_path, title, files_in_oebps, spine_items, resource_items, toc_entries)
+
+    file_id = upload_epub_to_mec_folder(drive_service, epub_path, mec_folder_id, book_id)
+    print(f"EPUB salvo em 'MEC Livros' (file_id={file_id}).")
+
+
+if __name__ == "__main__":
+    main()
