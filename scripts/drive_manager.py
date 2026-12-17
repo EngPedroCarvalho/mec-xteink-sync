@@ -14,7 +14,18 @@ def get_drive_service():
     client_secret = (os.environ.get("GDRIVE_CLIENT_SECRET") or "").strip()
     refresh_token = (os.environ.get("GDRIVE_REFRESH_TOKEN") or "").strip()
 
-    if client_id and client_secret and refresh_token:
+    missing_oauth = [
+        name
+        for name, val in (
+            ("GDRIVE_CLIENT_ID", client_id),
+            ("GDRIVE_CLIENT_SECRET", client_secret),
+            ("GDRIVE_REFRESH_TOKEN", refresh_token),
+        )
+        if not val
+    ]
+
+    if not missing_oauth:
+        print("Autenticando no Google Drive via OAuth de usuário (refresh_token).")
         creds = Credentials(
             token=None,
             refresh_token=refresh_token,
@@ -25,6 +36,7 @@ def get_drive_service():
         )
         return build("drive", "v3", credentials=creds, cache_discovery=False)
 
+    print(f"Aviso: variáveis OAuth ausentes/vazias ({', '.join(missing_oauth)}). Tentando Service Account.")
     raw_json = (os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON") or "").strip()
     if not raw_json:
         raise RuntimeError(
