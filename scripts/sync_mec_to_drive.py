@@ -1,0 +1,150 @@
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+from urllib.parse import urljoin
+import requests
+from epub_builder import write_epub
+from drive_manager import (
+    get_drive_service,
+    move_epubs_to_books_folder,
+    upload_epub_to_mec_folder,
+)
+
+
+def auth_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+
+
+def is_rental_expired(rental: dict) -> bool:
+    for field in ("expires_at", "expiration_date", "due_date", "end_date"):
+        raw_val = rental.get(field)
+        if not raw_val:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(raw_val).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) >= dt:
+                return True
+        except ValueError:
+            pass
+
+    if rental.get("is_expired") is True or rental.get("status") in ("expired", "returned", "finished"):
+        return True
+
+    return False
+
+
+def fetch_active_rental(base_url: str, token: str) -> dict | None:
+    url = urljoin(base_url, "/api/backend/rentals/active")
+    resp = requests.get(url, headers=auth_headers(token), timeout=30)
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict) or not data:
+        return None
+    if is_rental_expired(data):
+        return None
+    return data
+
+
+def fetch_manifest(base_url: str, token: str, book_id: str) -> dict:
+    url = urljoin(base_url, f"/api/backend/books/{book_id}/manifest")
+    resp = requests.get(url, headers=auth_headers(token), timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def download_resource(base_url: str, token: str, book_id: str, href: str) -> bytes:
+    proxy_base = urljoin(base_url, f"/epub-proxy/webpub/{book_id}/")
+    target_url = urljoin(proxy_base, href)
+    resp = requests.get(target_url, headers=auth_headers(token), timeout=60)
+    resp.raise_for_status()
+    return resp.content
+
+
+def main() -> None:
+    base_url = os.environ["MEC_BASE_URL"].rstrip("/")
+    token = os.environ["MEC_AUTH_TOKEN"]
+    mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"]
+    books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"]
+
+    drive_service = get_drive_service()
+    rental = fetch_active_rental(base_url, token)
+
+    if not rental:
+        moved = move_epubs_to_books_folder(drive_service, mec_folder_id, books_folder_id, keep_book_id=None)
+        print(f"Sem empréstimo ativo/válido. Arquivos movidos de 'MEC Livros' para 'Livros': {moved}")
+        return
+
+    book_id = str(rental.get("book_id") or rental.get("id") or "")
+    title = str(rental.get("title") or f"Livro_{book_id}")
+    if not book_id:
+        raise RuntimeError("Não foi possível identificar o ID do livro no empréstimo ativo.")
+
+    moved = move_epubs_to_books_folder(drive_service, mec_folder_id, books_folder_id, keep_book_id=book_id)
+    if moved:
+        print(f"Livros anteriores movidos de 'MEC Livros' para 'Livros': {moved}")
+
+    existing = drive_service.files().list(
+        q=f"'{mec_folder_id}' in parents and mimeType = 'application/epub+zip' and trashed = false",
+        fields="files(id, name, appProperties)",
+    ).execute()
+    for item in existing.get("files", []):
+        props = item.get("appProperties") or {}
+        if props.get("mec_book_id") == book_id:
+            print(f"Livro '{title}' (book_id={book_id}) já está em 'MEC Livros'. Nada novo a baixar.")
+            return
+
+    print(f"Gerando EPUB para empréstimo ativo: {title} (book_id={book_id})")
+    manifest = fetch_manifest(base_url, token, book_id)
+
+    reading_order = manifest.get("readingOrder", [])
+    resources = manifest.get("resources", [])
+    toc = manifest.get("toc", [])
+
+    files_in_oebps: dict[str, bytes] = {}
+    spine_items = []
+    resource_items = []
+
+    for idx, item in enumerate(reading_order):
+        href = item.get("href", "")
+        media_type = item.get("type", "application/xhtml+xml")
+        if not href:
+            continue
+        clean_href = href.lstrip("/")
+        files_in_oebps[clean_href] = download_resource(base_url, token, book_id, clean_href)
+        spine_items.append((f"spine_{idx}", clean_href, media_type))
+
+    for idx, res in enumerate(resources):
+        href = res.get("href", "")
+        media_type = res.get("type", "application/octet-stream")
+        if not href:
+            continue
+        clean_href = href.lstrip("/")
+        if clean_href not in files_in_oebps:
+            files_in_oebps[clean_href] = download_resource(base_url, token, book_id, clean_href)
+        resource_items.append((f"res_{idx}", clean_href, media_type))
+
+    toc_entries = [
+        (entry.get("title", f"Capítulo {i + 1}"), entry.get("href", "").lstrip("/"))
+        for i, entry in enumerate(toc)
+        if entry.get("href")
+    ]
+    if not toc_entries:
+        toc_entries = [(f"Parte {i + 1}", href) for i, (_, href, _) in enumerate(spine_items)]
+
+    safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
+    epub_path = Path("build") / f"{safe_filename}.epub"
+    write_epub(epub_path, title, files_in_oebps, spine_items, resource_items, toc_entries)
+
+    file_id = upload_epub_to_mec_folder(drive_service, epub_path, mec_folder_id, book_id)
+    print(f"EPUB salvo em 'MEC Livros' (file_id={file_id}).")
+
+
+if __name__ == "__main__":
+    main()
