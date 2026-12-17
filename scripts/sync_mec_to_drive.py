@@ -115,10 +115,10 @@ def find_rental_candidates(payload: object) -> list[dict]:
 
 
 def summarize_structure(payload: object, depth: int = 0) -> str:
-    if depth > 3:
+    if depth > 4:
         return "..."
     if isinstance(payload, dict):
-        keys = list(payload.keys())[:10]
+        keys = list(payload.keys())[:12]
         parts = [f"{k}: {summarize_structure(payload[k], depth + 1)}" for k in keys]
         return "{" + ", ".join(parts) + "}"
     if isinstance(payload, list):
@@ -172,7 +172,20 @@ def fetch_manifest(base_url: str, token: str, book_id: str) -> dict:
     url = urljoin(f"{base_url}/", f"api/backend/books/{book_id}/manifest")
     resp = requests.get(url, headers=build_headers(token, base_url), timeout=30)
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    if isinstance(data, dict) and isinstance(data.get("manifest"), dict):
+        return data["manifest"]
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        return data["data"]
+    return data if isinstance(data, dict) else {}
+
+
+def _extract_list_by_keys(manifest: dict, keys: tuple[str, ...]) -> list[dict]:
+    for k in keys:
+        val = manifest.get(k)
+        if isinstance(val, list) and val:
+            return [x for x in val if isinstance(x, dict)]
+    return []
 
 
 def download_resource(base_url: str, token: str, book_id: str, href: str) -> bytes:
@@ -227,18 +240,19 @@ def main() -> None:
 
     print(f"Gerando EPUB para empréstimo ativo: {title} (book_id={book_id})")
     manifest = fetch_manifest(base_url, token, book_id)
+    print(f"Estrutura do manifesto: {summarize_structure(manifest)}")
 
-    reading_order = manifest.get("readingOrder", [])
-    resources = manifest.get("resources", [])
-    toc = manifest.get("toc", [])
+    reading_order = _extract_list_by_keys(manifest, ("readingOrder", "reading_order", "spine", "chapters", "items"))
+    resources = _extract_list_by_keys(manifest, ("resources", "assets", "links"))
+    toc = _extract_list_by_keys(manifest, ("toc", "tableOfContents", "table_of_contents", "nav"))
 
     files_in_oebps: dict[str, bytes] = {}
     spine_items = []
     resource_items = []
 
     for idx, item in enumerate(reading_order):
-        href = item.get("href", "")
-        media_type = item.get("type", "application/xhtml+xml")
+        href = str(item.get("href") or item.get("url") or item.get("src") or "").strip()
+        media_type = str(item.get("type") or item.get("mediaType") or "application/xhtml+xml").strip()
         if not href:
             continue
         clean_href = href.lstrip("/")
@@ -247,8 +261,8 @@ def main() -> None:
         spine_items.append((f"spine_{idx}", clean_href, media_type))
 
     for idx, res in enumerate(resources):
-        href = res.get("href", "")
-        media_type = res.get("type", "application/octet-stream")
+        href = str(res.get("href") or res.get("url") or res.get("src") or "").strip()
+        media_type = str(res.get("type") or res.get("mediaType") or "application/octet-stream").strip()
         if not href:
             continue
         clean_href = href.lstrip("/")
@@ -257,9 +271,12 @@ def main() -> None:
         resource_items.append((f"res_{idx}", clean_href, media_type))
 
     toc_entries = [
-        (entry.get("title", f"Capítulo {i + 1}"), entry.get("href", "").lstrip("/"))
+        (
+            str(entry.get("title") or entry.get("label") or f"Capítulo {i + 1}"),
+            str(entry.get("href") or entry.get("url") or "").lstrip("/"),
+        )
         for i, entry in enumerate(toc)
-        if entry.get("href")
+        if (entry.get("href") or entry.get("url"))
     ]
     if not toc_entries:
         toc_entries = [(f"Parte {i + 1}", href) for i, (_, href, _) in enumerate(spine_items)]
