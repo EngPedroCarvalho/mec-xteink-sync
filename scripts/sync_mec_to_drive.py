@@ -100,6 +100,19 @@ def extract_title(item: dict, fallback_id: str) -> str:
     return f"Livro_{fallback_id}" if fallback_id else "Livro_MEC"
 
 
+def extract_webpub_id(manifest: dict) -> str:
+    links = manifest.get("links")
+    if isinstance(links, list):
+        for link in links:
+            if not isinstance(link, dict):
+                continue
+            href = str(link.get("href") or "")
+            match = re.search(r"/webpub/([^/]+)/manifest\.json", href)
+            if match:
+                return match.group(1).strip()
+    return ""
+
+
 def find_rental_candidates(payload: object) -> list[dict]:
     found: list[dict] = []
 
@@ -200,6 +213,7 @@ def download_resource(
     base_url: str,
     token: str,
     book_id: str,
+    webpub_id: str,
     rental_id: str,
     raw_href: str,
     debug_first: bool = False,
@@ -210,19 +224,20 @@ def download_resource(
     no_oebps = no_lead[6:] if no_lead.lower().startswith("oebps/") else no_lead
     encoded_no_lead = quote(no_lead, safe="")
 
-    urls_to_try = [
+    urls_to_try: list[str] = []
+    if webpub_id:
+        urls_to_try.extend([
+            f"{base_url}/epub-proxy/webpub/{webpub_id}/{no_lead}",
+            f"{base_url}/epub-proxy/webpub/{webpub_id}/{no_oebps}",
+        ])
+    urls_to_try.extend([
         f"{base_url}/epub-proxy/webpub/{book_id}/{no_lead}",
         f"{base_url}/epub-proxy/webpub/{book_id}/{no_oebps}",
-        f"{base_url}/epub-proxy/{book_id}/{no_lead}",
-        f"{base_url}/epub-proxy/{book_id}/{no_oebps}",
         f"{base_url}/api/backend/books/{book_id}/files/{encoded_no_lead}",
         f"{base_url}/api/backend/books/{book_id}/assets/{encoded_no_lead}",
-    ]
+    ])
     if rental_id:
-        urls_to_try.extend([
-            f"{base_url}/epub-proxy/webpub/{rental_id}/{no_lead}",
-            f"{base_url}/api/backend/rentals/{rental_id}/resource?href={encoded_no_lead}",
-        ])
+        urls_to_try.append(f"{base_url}/api/backend/rentals/{rental_id}/resource?href={encoded_no_lead}")
 
     attempts_log = []
     for target_url in urls_to_try:
@@ -288,7 +303,9 @@ def main() -> None:
 
     print(f"Gerando EPUB para empréstimo ativo: {title} (book_id={book_id})")
     manifest = fetch_manifest(base_url, token, book_id)
+    webpub_id = extract_webpub_id(manifest)
     print(f"Estrutura do manifesto: {summarize_structure(manifest)}")
+    print(f"WebPub ID extraído: {webpub_id or '(não encontrado)'}")
 
     reading_order = _extract_list_by_keys(manifest, ("readingOrder", "reading_order", "spine", "chapters", "items"))
     resources = _extract_list_by_keys(manifest, ("resources", "assets", "links"))
@@ -307,7 +324,7 @@ def main() -> None:
         if not href:
             continue
         clean_href = href.lstrip("/")
-        blob = download_resource(base_url, token, book_id, rental_id, href, debug_first=(idx == 0))
+        blob = download_resource(base_url, token, book_id, webpub_id, rental_id, href, debug_first=(idx == 0))
         files_in_oebps[clean_href] = blob
         spine_items.append((f"spine_{idx}", clean_href, media_type))
 
@@ -318,7 +335,9 @@ def main() -> None:
             continue
         clean_href = href.lstrip("/")
         if clean_href not in files_in_oebps:
-            files_in_oebps[clean_href] = download_resource(base_url, token, book_id, rental_id, href, debug_first=False)
+            files_in_oebps[clean_href] = download_resource(
+                base_url, token, book_id, webpub_id, rental_id, href, debug_first=False
+            )
         resource_items.append((f"res_{idx}", clean_href, media_type))
 
     toc_entries = [
