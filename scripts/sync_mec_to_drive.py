@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 from urllib.parse import urljoin
 import requests
 from epub_builder import write_epub
@@ -16,6 +17,16 @@ def auth_headers(token: str) -> dict[str, str]:
         "Authorization": f"Bearer {token}",
         "Accept": "application/json",
     }
+
+
+def resolve_base_url() -> str:
+    raw = (os.environ.get("MEC_BASE_URL") or "").strip()
+    # Extrai o primeiro domínio/URL válido caso haja texto ou caracteres extras no secret
+    match = re.search(r"(?:https?://)?([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})", raw)
+    if match:
+        host = match.group(1).strip(".")
+        return f"https://{host}"
+    return "https://meclivros.mec.gov.br"
 
 
 def is_rental_expired(rental: dict) -> bool:
@@ -39,7 +50,7 @@ def is_rental_expired(rental: dict) -> bool:
 
 
 def fetch_active_rental(base_url: str, token: str) -> dict | None:
-    url = urljoin(base_url, "/api/backend/rentals/active")
+    url = urljoin(f"{base_url}/", "api/backend/rentals/active")
     resp = requests.get(url, headers=auth_headers(token), timeout=30)
     if resp.status_code == 404:
         return None
@@ -53,29 +64,22 @@ def fetch_active_rental(base_url: str, token: str) -> dict | None:
 
 
 def fetch_manifest(base_url: str, token: str, book_id: str) -> dict:
-    url = urljoin(base_url, f"/api/backend/books/{book_id}/manifest")
+    url = urljoin(f"{base_url}/", f"api/backend/books/{book_id}/manifest")
     resp = requests.get(url, headers=auth_headers(token), timeout=30)
     resp.raise_for_status()
     return resp.json()
 
 
 def download_resource(base_url: str, token: str, book_id: str, href: str) -> bytes:
-    proxy_base = urljoin(base_url, f"/epub-proxy/webpub/{book_id}/")
-    target_url = urljoin(proxy_base, href)
+    proxy_base = urljoin(f"{base_url}/", f"epub-proxy/webpub/{book_id}/")
+    target_url = urljoin(proxy_base, href.lstrip("/"))
     resp = requests.get(target_url, headers=auth_headers(token), timeout=60)
     resp.raise_for_status()
     return resp.content
 
 
 def main() -> None:
-    raw_base = (os.environ.get("MEC_BASE_URL") or "").strip()
-    raw_base = raw_base.replace("[", "").replace("]", "").strip().strip('"').strip("'")
-    if not raw_base or " " in raw_base:
-        raw_base = "https://meclivros.mec.gov.br"
-    if not raw_base.startswith(("http://", "https://")):
-        raw_base = f"https://{raw_base}"
-    base_url = raw_base.rstrip("/")
-
+    base_url = resolve_base_url()
     token = os.environ["MEC_AUTH_TOKEN"].strip()
     mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"].strip()
     books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"].strip()
