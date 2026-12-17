@@ -68,7 +68,12 @@ def download_resource(base_url: str, token: str, book_id: str, href: str) -> byt
 
 
 def main() -> None:
-    base_url = os.environ["MEC_BASE_URL"].rstrip("/")
+    raw_base = (os.environ.get("MEC_BASE_URL") or "").strip()
+if not raw_base:
+    raw_base = "https://meclivros.mec.gov.br"
+if not raw_base.startswith(("http://", "https://")):
+    raw_base = f"https://{raw_base}"
+base_url = raw_base.rstrip("/")
     token = os.environ["MEC_AUTH_TOKEN"]
     mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"]
     books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"]
