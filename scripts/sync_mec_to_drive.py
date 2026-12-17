@@ -188,31 +188,39 @@ def _extract_list_by_keys(manifest: dict, keys: tuple[str, ...]) -> list[dict]:
     return []
 
 
-def download_resource(base_url: str, token: str, book_id: str, href: str) -> bytes:
-    proxy_base = urljoin(f"{base_url}/", f"epub-proxy/webpub/{book_id}/")
+def download_resource(base_url: str, token: str, book_id: str, raw_href: str) -> bytes:
     headers = build_headers(token, base_url)
-    clean = href.lstrip("/")
+    stripped = raw_href.strip()
+    no_lead = stripped.lstrip("/")
+    no_oebps = no_lead[6:] if no_lead.lower().startswith("oebps/") else no_lead
 
-    candidates = [clean]
-    if clean.lower().startswith("oebps/"):
-        candidates.insert(0, clean[6:])
+    urls_to_try = [
+        urljoin(f"{base_url}/epub-proxy/webpub/{book_id}/", no_oebps),
+        urljoin(f"{base_url}/epub-proxy/webpub/{book_id}/", no_lead),
+        urljoin(f"{base_url}/", no_lead),
+        urljoin(f"{base_url}/", f"api/backend/books/{book_id}/resource?href={no_lead}"),
+    ]
 
+    last_resp: requests.Response | None = None
     last_exc: Exception | None = None
-    for rel_path in candidates:
-        target_url = urljoin(proxy_base, rel_path)
+
+    for target_url in urls_to_try:
         try:
             resp = requests.get(target_url, headers=headers, timeout=60)
-            resp.raise_for_status()
-            return resp.content
-        except requests.HTTPError as exc:
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+            last_resp = resp
+        except requests.RequestException as exc:
             last_exc = exc
-            if exc.response is not None and exc.response.status_code in (400, 404):
-                continue
-            raise
 
+    if last_resp is not None:
+        body_preview = (last_resp.text or "").strip().replace("\n", " ")[:200]
+        raise RuntimeError(
+            f"Falha ao baixar '{raw_href}' (último status HTTP {last_resp.status_code} em {last_resp.url}): {body_preview}"
+        )
     if last_exc:
         raise last_exc
-    raise RuntimeError(f"Falha ao baixar recurso: {href}")
+    raise RuntimeError(f"Falha ao baixar recurso: {raw_href}")
 
 
 def main() -> None:
@@ -265,6 +273,11 @@ def main() -> None:
     resources = _extract_list_by_keys(manifest, ("resources", "assets", "links"))
     toc = _extract_list_by_keys(manifest, ("toc", "tableOfContents", "table_of_contents", "nav"))
 
+    if reading_order:
+        print(f"Primeiro item de readingOrder: {reading_order[0]}")
+    if isinstance(manifest.get("links"), list):
+        print(f"Links do manifesto: {manifest['links']}")
+
     files_in_oebps: dict[str, bytes] = {}
     spine_items = []
     resource_items = []
@@ -275,7 +288,7 @@ def main() -> None:
         if not href:
             continue
         clean_href = href.lstrip("/")
-        blob = download_resource(base_url, token, book_id, clean_href)
+        blob = download_resource(base_url, token, book_id, href)
         files_in_oebps[clean_href] = blob
         spine_items.append((f"spine_{idx}", clean_href, media_type))
 
@@ -286,7 +299,7 @@ def main() -> None:
             continue
         clean_href = href.lstrip("/")
         if clean_href not in files_in_oebps:
-            files_in_oebps[clean_href] = download_resource(base_url, token, book_id, clean_href)
+            files_in_oebps[clean_href] = download_resource(base_url, token, book_id, href)
         resource_items.append((f"res_{idx}", clean_href, media_type))
 
     toc_entries = [
