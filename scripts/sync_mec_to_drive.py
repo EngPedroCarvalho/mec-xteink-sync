@@ -69,7 +69,8 @@ def download_resource(base_url: str, token: str, book_id: str, href: str) -> byt
 
 def main() -> None:
     raw_base = (os.environ.get("MEC_BASE_URL") or "").strip()
-    if not raw_base:
+    raw_base = raw_base.replace("[", "").replace("]", "").strip().strip('"').strip("'")
+    if not raw_base or " " in raw_base:
         raw_base = "https://meclivros.mec.gov.br"
     if not raw_base.startswith(("http://", "https://")):
         raw_base = f"https://{raw_base}"
