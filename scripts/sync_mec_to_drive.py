@@ -11,17 +11,32 @@ from drive_manager import (
     upload_epub_to_mec_folder,
 )
 
+CANDIDATE_RENTAL_PATHS = [
+    "/api/backend/rentals/active",
+    "/api/backend/rentals/current",
+    "/api/backend/rentals",
+    "/api/backend/loans/active",
+    "/api/backend/loans",
+    "/api/backend/my-books",
+    "/api/backend/user/rentals",
+    "/api/backend/user/books",
+]
 
-def auth_headers(token: str) -> dict[str, str]:
+
+def build_headers(token: str, base_url: str) -> dict[str, str]:
+    clean_token = token.strip()
+    if clean_token.lower().startswith("bearer "):
+        clean_token = clean_token[7:].strip()
     return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
+        "Authorization": f"Bearer {clean_token}",
+        "Cookie": f"auth_token={clean_token}",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"{base_url}/",
     }
 
 
 def resolve_base_url() -> str:
     raw = (os.environ.get("MEC_BASE_URL") or "").strip()
-    # Extrai o primeiro domínio/URL válido caso haja texto ou caracteres extras no secret
     match = re.search(r"(?:https?://)?([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})", raw)
     if match:
         host = match.group(1).strip(".")
@@ -30,7 +45,7 @@ def resolve_base_url() -> str:
 
 
 def is_rental_expired(rental: dict) -> bool:
-    for field in ("expires_at", "expiration_date", "due_date", "end_date"):
+    for field in ("expires_at", "expiration_date", "due_date", "end_date", "expiresAt", "dueDate"):
         raw_val = rental.get(field)
         if not raw_val:
             continue
@@ -43,29 +58,84 @@ def is_rental_expired(rental: dict) -> bool:
         except ValueError:
             pass
 
-    if rental.get("is_expired") is True or rental.get("status") in ("expired", "returned", "finished"):
+    if rental.get("is_expired") is True or str(rental.get("status", "")).lower() in (
+        "expired",
+        "returned",
+        "finished",
+        "expirado",
+        "devolvido",
+    ):
         return True
 
     return False
 
 
+def extract_rental_item(payload: object) -> dict | None:
+    if isinstance(payload, dict):
+        # Caso venha aninhado em chaves comuns
+        for key in ("rental", "activeRental", "active_rental", "loan", "data", "item", "book"):
+            nested = payload.get(key)
+            if isinstance(nested, dict) and (
+                nested.get("book_id") or nested.get("bookId") or nested.get("id") or nested.get("title")
+            ):
+                return nested
+            if isinstance(nested, list) and nested:
+                first = extract_rental_item(nested[0])
+                if first:
+                    return first
+
+        if payload.get("book_id") or payload.get("bookId") or payload.get("id") or payload.get("title"):
+            return payload
+
+    elif isinstance(payload, list) and payload:
+        for item in payload:
+            if isinstance(item, dict) and not is_rental_expired(item):
+                return extract_rental_item(item) or item
+        if isinstance(payload[0], dict):
+            return extract_rental_item(payload[0]) or payload[0]
+
+    return None
+
+
 def fetch_active_rental(base_url: str, token: str) -> dict | None:
-    url = urljoin(f"{base_url}/", "api/backend/rentals/active")
-    resp = requests.get(url, headers=auth_headers(token), timeout=30)
-    if resp.status_code == 404:
-        return None
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, dict) or not data:
-        return None
-    if is_rental_expired(data):
-        return None
-    return data
+    headers = build_headers(token, base_url)
+    diagnostics = []
+
+    for path in CANDIDATE_RENTAL_PATHS:
+        url = urljoin(f"{base_url}/", path.lstrip("/"))
+        try:
+            resp = requests.get(url, headers=headers, timeout=25)
+        except requests.RequestException as exc:
+            diagnostics.append(f"{path} -> erro de rede: {exc}")
+            continue
+
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except ValueError:
+                diagnostics.append(f"{path} -> 200 mas resposta não é JSON")
+                continue
+
+            item = extract_rental_item(data)
+            if item and not is_rental_expired(item):
+                print(f"Empréstimo encontrado via rota: {path}")
+                return item
+            diagnostics.append(f"{path} -> 200 sem empréstimo ativo/válido")
+        elif resp.status_code == 404:
+            diagnostics.append(f"{path} -> 404")
+        else:
+            snippet = (resp.text or "").strip().replace("\n", " ")[:120]
+            diagnostics.append(f"{path} -> HTTP {resp.status_code} ({snippet})")
+
+    print("Diagnóstico das rotas testadas:")
+    for line in diagnostics:
+        print(f"  - {line}")
+    return None
 
 
 def fetch_manifest(base_url: str, token: str, book_id: str) -> dict:
     url = urljoin(f"{base_url}/", f"api/backend/books/{book_id}/manifest")
-    resp = requests.get(url, headers=auth_headers(token), timeout=30)
+    resp = requests.get(url, headers=build_headers(token, base_url), timeout=30)
     resp.raise_for_status()
     return resp.json()
 
@@ -73,27 +143,41 @@ def fetch_manifest(base_url: str, token: str, book_id: str) -> dict:
 def download_resource(base_url: str, token: str, book_id: str, href: str) -> bytes:
     proxy_base = urljoin(f"{base_url}/", f"epub-proxy/webpub/{book_id}/")
     target_url = urljoin(proxy_base, href.lstrip("/"))
-    resp = requests.get(target_url, headers=auth_headers(token), timeout=60)
+    resp = requests.get(target_url, headers=build_headers(token, base_url), timeout=60)
     resp.raise_for_status()
     return resp.content
 
 
 def main() -> None:
     base_url = resolve_base_url()
-    token = os.environ["MEC_AUTH_TOKEN"].strip()
+    token = (os.environ.get("MEC_AUTH_TOKEN") or "").strip()
     mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"].strip()
     books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"].strip()
+    forced_book_id = (os.environ.get("MEC_BOOK_ID") or "").strip()
+
+    if not token:
+        raise RuntimeError("MEC_AUTH_TOKEN está vazio.")
 
     drive_service = get_drive_service()
-    rental = fetch_active_rental(base_url, token)
+
+    if forced_book_id:
+        rental = {"book_id": forced_book_id, "title": f"Livro_{forced_book_id}"}
+    else:
+        rental = fetch_active_rental(base_url, token)
 
     if not rental:
         moved = move_epubs_to_books_folder(drive_service, mec_folder_id, books_folder_id, keep_book_id=None)
-        print(f"Sem empréstimo ativo/válido. Arquivos movidos de 'MEC Livros' para 'Livros': {moved}")
+        print(f"Sem empréstimo ativo/válido detectado. Arquivos movidos de 'MEC Livros' para 'Livros': {moved}")
         return
 
-    book_id = str(rental.get("book_id") or rental.get("id") or "")
-    title = str(rental.get("title") or f"Livro_{book_id}")
+    book_id = str(
+        rental.get("book_id")
+        or rental.get("bookId")
+        or rental.get("id")
+        or ""
+    ).strip()
+    title = str(rental.get("title") or rental.get("name") or f"Livro_{book_id}").strip()
+
     if not book_id:
         raise RuntimeError("Não foi possível identificar o ID do livro no empréstimo ativo.")
 
