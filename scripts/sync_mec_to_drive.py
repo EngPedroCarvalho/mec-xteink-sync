@@ -190,10 +190,29 @@ def _extract_list_by_keys(manifest: dict, keys: tuple[str, ...]) -> list[dict]:
 
 def download_resource(base_url: str, token: str, book_id: str, href: str) -> bytes:
     proxy_base = urljoin(f"{base_url}/", f"epub-proxy/webpub/{book_id}/")
-    target_url = urljoin(proxy_base, href.lstrip("/"))
-    resp = requests.get(target_url, headers=build_headers(token, base_url), timeout=60)
-    resp.raise_for_status()
-    return resp.content
+    headers = build_headers(token, base_url)
+    clean = href.lstrip("/")
+
+    candidates = [clean]
+    if clean.lower().startswith("oebps/"):
+        candidates.insert(0, clean[6:])
+
+    last_exc: Exception | None = None
+    for rel_path in candidates:
+        target_url = urljoin(proxy_base, rel_path)
+        try:
+            resp = requests.get(target_url, headers=headers, timeout=60)
+            resp.raise_for_status()
+            return resp.content
+        except requests.HTTPError as exc:
+            last_exc = exc
+            if exc.response is not None and exc.response.status_code in (400, 404):
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"Falha ao baixar recurso: {href}")
 
 
 def main() -> None:
@@ -284,15 +303,4 @@ def main() -> None:
     print(f"Resumo do manifesto: spine={len(spine_items)}, resources={len(resource_items)}, toc={len(toc_entries)}")
     if spine_items:
         first_blob = files_in_oebps.get(spine_items[0][1], b"")
-        print(f"Primeiro capítulo ({spine_items[0][1]}): {len(first_blob)} bytes")
-
-    safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
-    epub_path = Path("build") / f"{safe_filename}.epub"
-    write_epub(epub_path, title, files_in_oebps, spine_items, resource_items, toc_entries)
-
-    file_id = upload_epub_to_mec_folder(drive_service, epub_path, mec_folder_id, book_id)
-    print(f"EPUB salvo em 'MEC Livros' (file_id={file_id}).")
-
-
-if __name__ == "__main__":
-    main()
+        print(f"Primeiro capítulo ({spine_items[0][1]}):
