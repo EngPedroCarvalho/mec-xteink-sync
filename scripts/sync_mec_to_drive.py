@@ -242,7 +242,8 @@ def main() -> None:
         if not href:
             continue
         clean_href = href.lstrip("/")
-        files_in_oebps[clean_href] = download_resource(base_url, token, book_id, clean_href)
+        blob = download_resource(base_url, token, book_id, clean_href)
+        files_in_oebps[clean_href] = blob
         spine_items.append((f"spine_{idx}", clean_href, media_type))
 
     for idx, res in enumerate(resources):
@@ -262,6 +263,11 @@ def main() -> None:
     ]
     if not toc_entries:
         toc_entries = [(f"Parte {i + 1}", href) for i, (_, href, _) in enumerate(spine_items)]
+
+    print(f"Resumo do manifesto: spine={len(spine_items)}, resources={len(resource_items)}, toc={len(toc_entries)}")
+    if spine_items:
+        first_blob = files_in_oebps.get(spine_items[0][1], b"")
+        print(f"Primeiro capítulo ({spine_items[0][1]}): {len(first_blob)} bytes")
 
     safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
     epub_path = Path("build") / f"{safe_filename}.epub"
