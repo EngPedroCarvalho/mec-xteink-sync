@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 import requests
 from epub_builder import write_epub
 from drive_manager import (
@@ -27,7 +27,7 @@ def build_headers(token: str, base_url: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {clean_token}",
         "Cookie": f"auth_token={clean_token}",
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "*/*",
         "Referer": f"{base_url}/",
     }
 
@@ -76,6 +76,14 @@ def extract_book_id(item: dict) -> str:
                 nested_book_id = extract_book_id(item["book"])
                 if nested_book_id:
                     return nested_book_id
+            return str(val).strip()
+    return ""
+
+
+def extract_rental_id(item: dict) -> str:
+    for key in ("id", "rental_id", "rentalId"):
+        val = item.get(key)
+        if val is not None and str(val).strip():
             return str(val).strip()
     return ""
 
@@ -188,39 +196,51 @@ def _extract_list_by_keys(manifest: dict, keys: tuple[str, ...]) -> list[dict]:
     return []
 
 
-def download_resource(base_url: str, token: str, book_id: str, raw_href: str) -> bytes:
+def download_resource(
+    base_url: str,
+    token: str,
+    book_id: str,
+    rental_id: str,
+    raw_href: str,
+    debug_first: bool = False,
+) -> bytes:
     headers = build_headers(token, base_url)
     stripped = raw_href.strip()
     no_lead = stripped.lstrip("/")
     no_oebps = no_lead[6:] if no_lead.lower().startswith("oebps/") else no_lead
+    encoded_no_lead = quote(no_lead, safe="")
 
     urls_to_try = [
-        urljoin(f"{base_url}/epub-proxy/webpub/{book_id}/", no_oebps),
-        urljoin(f"{base_url}/epub-proxy/webpub/{book_id}/", no_lead),
-        urljoin(f"{base_url}/", no_lead),
-        urljoin(f"{base_url}/", f"api/backend/books/{book_id}/resource?href={no_lead}"),
+        f"{base_url}/epub-proxy/webpub/{book_id}/{no_lead}",
+        f"{base_url}/epub-proxy/webpub/{book_id}/{no_oebps}",
+        f"{base_url}/epub-proxy/{book_id}/{no_lead}",
+        f"{base_url}/epub-proxy/{book_id}/{no_oebps}",
+        f"{base_url}/api/backend/books/{book_id}/files/{encoded_no_lead}",
+        f"{base_url}/api/backend/books/{book_id}/assets/{encoded_no_lead}",
     ]
+    if rental_id:
+        urls_to_try.extend([
+            f"{base_url}/epub-proxy/webpub/{rental_id}/{no_lead}",
+            f"{base_url}/api/backend/rentals/{rental_id}/resource?href={encoded_no_lead}",
+        ])
 
-    last_resp: requests.Response | None = None
-    last_exc: Exception | None = None
-
+    attempts_log = []
     for target_url in urls_to_try:
         try:
             resp = requests.get(target_url, headers=headers, timeout=60)
+            body_txt = (resp.text or "").strip().replace("\n", " ")[:160]
             if resp.status_code == 200 and resp.content:
                 return resp.content
-            last_resp = resp
+            attempts_log.append(f"HTTP {resp.status_code} em {target_url} -> {body_txt}")
         except requests.RequestException as exc:
-            last_exc = exc
+            attempts_log.append(f"ERR em {target_url} -> {exc}")
 
-    if last_resp is not None:
-        body_preview = (last_resp.text or "").strip().replace("\n", " ")[:200]
-        raise RuntimeError(
-            f"Falha ao baixar '{raw_href}' (último status HTTP {last_resp.status_code} em {last_resp.url}): {body_preview}"
-        )
-    if last_exc:
-        raise last_exc
-    raise RuntimeError(f"Falha ao baixar recurso: {raw_href}")
+    if debug_first:
+        print("Detalhes das tentativas de download do primeiro recurso:")
+        for line in attempts_log:
+            print(f"  * {line}")
+
+    raise RuntimeError(f"Falha ao baixar '{raw_href}': {attempts_log[-1] if attempts_log else 'sem resposta'}")
 
 
 def main() -> None:
@@ -246,6 +266,7 @@ def main() -> None:
         return
 
     book_id = extract_book_id(rental)
+    rental_id = extract_rental_id(rental)
     title = extract_title(rental, book_id)
 
     if not book_id:
@@ -275,8 +296,6 @@ def main() -> None:
 
     if reading_order:
         print(f"Primeiro item de readingOrder: {reading_order[0]}")
-    if isinstance(manifest.get("links"), list):
-        print(f"Links do manifesto: {manifest['links']}")
 
     files_in_oebps: dict[str, bytes] = {}
     spine_items = []
@@ -288,7 +307,7 @@ def main() -> None:
         if not href:
             continue
         clean_href = href.lstrip("/")
-        blob = download_resource(base_url, token, book_id, href)
+        blob = download_resource(base_url, token, book_id, rental_id, href, debug_first=(idx == 0))
         files_in_oebps[clean_href] = blob
         spine_items.append((f"spine_{idx}", clean_href, media_type))
 
@@ -299,7 +318,7 @@ def main() -> None:
             continue
         clean_href = href.lstrip("/")
         if clean_href not in files_in_oebps:
-            files_in_oebps[clean_href] = download_resource(base_url, token, book_id, href)
+            files_in_oebps[clean_href] = download_resource(base_url, token, book_id, rental_id, href, debug_first=False)
         resource_items.append((f"res_{idx}", clean_href, media_type))
 
     toc_entries = [
