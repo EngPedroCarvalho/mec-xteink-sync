@@ -12,10 +12,7 @@ from drive_manager import (
 )
 
 CANDIDATE_RENTAL_PATHS = [
-    "/api/backend/rentals/active",
-    "/api/backend/rentals/current",
     "/api/backend/rentals",
-    "/api/backend/loans/active",
     "/api/backend/loans",
     "/api/backend/my-books",
     "/api/backend/user/rentals",
@@ -44,9 +41,15 @@ def resolve_base_url() -> str:
     return "https://meclivros.mec.gov.br"
 
 
-def is_rental_expired(rental: dict) -> bool:
-    for field in ("expires_at", "expiration_date", "due_date", "end_date", "expiresAt", "dueDate"):
-        raw_val = rental.get(field)
+def is_explicitly_inactive(item: dict) -> bool:
+    status = str(item.get("status") or item.get("state") or item.get("situation") or "").strip().lower()
+    if status in {"expired", "returned", "finished", "cancelled", "canceled", "inactive", "expirado", "devolvido", "encerrado"}:
+        return True
+    if item.get("is_expired") is True or item.get("expired") is True or item.get("active") is False:
+        return True
+
+    for field in ("expires_at", "expiration_date", "due_date", "end_date", "expiresAt", "dueDate", "endDate"):
+        raw_val = item.get(field)
         if not raw_val:
             continue
         try:
@@ -58,43 +61,67 @@ def is_rental_expired(rental: dict) -> bool:
         except ValueError:
             pass
 
-    if rental.get("is_expired") is True or str(rental.get("status", "")).lower() in (
-        "expired",
-        "returned",
-        "finished",
-        "expirado",
-        "devolvido",
-    ):
-        return True
-
     return False
 
 
-def extract_rental_item(payload: object) -> dict | None:
+def extract_book_id(item: dict) -> str:
+    for key in ("book_id", "bookId", "livro_id", "livroId", "id", "uuid"):
+        val = item.get(key)
+        if val is not None and str(val).strip():
+            # Evita confundir um ID de empréstimo se existir 'book' dentro do objeto
+            if key in ("id", "uuid") and isinstance(item.get("book"), dict):
+                nested_book_id = extract_book_id(item["book"])
+                if nested_book_id:
+                    return nested_book_id
+            return str(val).strip()
+    return ""
+
+
+def extract_title(item: dict, fallback_id: str) -> str:
+    for key in ("title", "book_title", "bookTitle", "name", "titulo"):
+        val = item.get(key)
+        if val and str(val).strip():
+            return str(val).strip()
+    if isinstance(item.get("book"), dict):
+        nested_title = extract_title(item["book"], "")
+        if nested_title:
+            return nested_title
+    return f"Livro_{fallback_id}" if fallback_id else "Livro_MEC"
+
+
+def find_rental_candidates(payload: object) -> list[dict]:
+    found: list[dict] = []
+
+    def walk(node: object) -> None:
+        if isinstance(node, list):
+            for elem in node:
+                walk(elem)
+        elif isinstance(node, dict):
+            has_book_ref = (
+                any(k in node for k in ("book_id", "bookId", "livro_id", "livroId", "book", "title", "titulo"))
+                or ("id" in node and any(k in node for k in ("status", "expires_at", "expiration_date", "due_date", "end_date", "rentalId", "rental_id", "userId", "user_id")))
+            )
+            if has_book_ref and extract_book_id(node):
+                found.append(node)
+            for val in node.values():
+                if isinstance(val, (dict, list)):
+                    walk(val)
+
+    walk(payload)
+    return found
+
+
+def summarize_structure(payload: object, depth: int = 0) -> str:
+    if depth > 3:
+        return "..."
     if isinstance(payload, dict):
-        # Caso venha aninhado em chaves comuns
-        for key in ("rental", "activeRental", "active_rental", "loan", "data", "item", "book"):
-            nested = payload.get(key)
-            if isinstance(nested, dict) and (
-                nested.get("book_id") or nested.get("bookId") or nested.get("id") or nested.get("title")
-            ):
-                return nested
-            if isinstance(nested, list) and nested:
-                first = extract_rental_item(nested[0])
-                if first:
-                    return first
-
-        if payload.get("book_id") or payload.get("bookId") or payload.get("id") or payload.get("title"):
-            return payload
-
-    elif isinstance(payload, list) and payload:
-        for item in payload:
-            if isinstance(item, dict) and not is_rental_expired(item):
-                return extract_rental_item(item) or item
-        if isinstance(payload[0], dict):
-            return extract_rental_item(payload[0]) or payload[0]
-
-    return None
+        keys = list(payload.keys())[:10]
+        parts = [f"{k}: {summarize_structure(payload[k], depth + 1)}" for k in keys]
+        return "{" + ", ".join(parts) + "}"
+    if isinstance(payload, list):
+        sample = summarize_structure(payload[0], depth + 1) if payload else "vazio"
+        return f"list(len={len(payload)}, item0={sample})"
+    return type(payload).__name__
 
 
 def fetch_active_rental(base_url: str, token: str) -> dict | None:
@@ -116,11 +143,16 @@ def fetch_active_rental(base_url: str, token: str) -> dict | None:
                 diagnostics.append(f"{path} -> 200 mas resposta não é JSON")
                 continue
 
-            item = extract_rental_item(data)
-            if item and not is_rental_expired(item):
-                print(f"Empréstimo encontrado via rota: {path}")
-                return item
-            diagnostics.append(f"{path} -> 200 sem empréstimo ativo/válido")
+            print(f"Estrutura recebida de {path}: {summarize_structure(data)}")
+            candidates = find_rental_candidates(data)
+            active_candidates = [c for c in candidates if not is_explicitly_inactive(c)]
+
+            if active_candidates:
+                chosen = active_candidates[0]
+                print(f"Empréstimo ativo encontrado via {path} (total de candidatos: {len(candidates)}).")
+                return chosen
+
+            diagnostics.append(f"{path} -> 200 (candidatos encontrados: {len(candidates)}, ativos: 0)")
         elif resp.status_code == 404:
             diagnostics.append(f"{path} -> 404")
         else:
@@ -170,13 +202,8 @@ def main() -> None:
         print(f"Sem empréstimo ativo/válido detectado. Arquivos movidos de 'MEC Livros' para 'Livros': {moved}")
         return
 
-    book_id = str(
-        rental.get("book_id")
-        or rental.get("bookId")
-        or rental.get("id")
-        or ""
-    ).strip()
-    title = str(rental.get("title") or rental.get("name") or f"Livro_{book_id}").strip()
+    book_id = extract_book_id(rental)
+    title = extract_title(rental, book_id)
 
     if not book_id:
         raise RuntimeError("Não foi possível identificar o ID do livro no empréstimo ativo.")
