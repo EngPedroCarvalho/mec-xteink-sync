@@ -45,6 +45,10 @@ def is_explicitly_inactive(item: dict) -> bool:
     status = str(item.get("status") or item.get("state") or item.get("situation") or "").strip().lower()
     if status in {"expired", "returned", "finished", "cancelled", "canceled", "inactive", "expirado", "devolvido", "encerrado"}:
         return True
+    if item.get("returned_at") is not None:
+        return True
+    if "days_remaining" in item and isinstance(item["days_remaining"], (int, float)) and item["days_remaining"] <= 0:
+        return True
     if item.get("is_expired") is True or item.get("expired") is True or item.get("active") is False:
         return True
 
@@ -68,7 +72,6 @@ def extract_book_id(item: dict) -> str:
     for key in ("book_id", "bookId", "livro_id", "livroId", "id", "uuid"):
         val = item.get(key)
         if val is not None and str(val).strip():
-            # Evita confundir um ID de empréstimo se existir 'book' dentro do objeto
             if key in ("id", "uuid") and isinstance(item.get("book"), dict):
                 nested_book_id = extract_book_id(item["book"])
                 if nested_book_id:
@@ -87,6 +90,70 @@ def extract_title(item: dict, fallback_id: str) -> str:
         if nested_title:
             return nested_title
     return f"Livro_{fallback_id}" if fallback_id else "Livro_MEC"
+
+
+def _normalize_person_value(val: object) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        for k in ("name", "full_name", "fullName", "display_name", "displayName", "title"):
+            v = val.get(k)
+            if v and str(v).strip():
+                return str(v).strip()
+        return ""
+    if isinstance(val, list):
+        names = [_normalize_person_value(elem) for elem in val]
+        cleaned = [n for n in names if n]
+        # Remove duplicatas preservando ordem
+        seen: set[str] = set()
+        unique = []
+        for n in cleaned:
+            key = n.lower()
+            if key not in seen:
+                seen.add(key)
+                unique.append(n)
+        return ", ".join(unique)
+    return str(val).strip()
+
+
+def extract_author(rental: dict, manifest: dict | None = None) -> str:
+    author_keys = ("author", "authors", "creator", "creators", "autor", "autores", "writer", "writers")
+
+    for source in (rental, rental.get("book") if isinstance(rental.get("book"), dict) else {}):
+        for key in author_keys:
+            if key in source:
+                extracted = _normalize_person_value(source.get(key))
+                if extracted:
+                    return extracted
+
+    if isinstance(manifest, dict):
+        meta = manifest.get("metadata")
+        containers = [meta, manifest] if isinstance(meta, dict) else [manifest]
+        for container in containers:
+            for key in author_keys:
+                if key in container:
+                    extracted = _normalize_person_value(container.get(key))
+                    if extracted:
+                        return extracted
+
+    return "Autor Desconhecido"
+
+
+def sanitize_filename_part(text: str) -> str:
+    # Remove caracteres inválidos em nomes de arquivos e normaliza espaços
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned
+
+
+def build_epub_filename(title: str, author: str, book_id: str) -> str:
+    safe_title = sanitize_filename_part(title) or f"Livro_{book_id}"
+    safe_author = sanitize_filename_part(author)
+    if safe_author and safe_author.lower() != "autor desconhecido":
+        return f"{safe_title} - {safe_author}.epub"
+    return f"{safe_title}.epub"
 
 
 def find_rental_candidates(payload: object) -> list[dict]:
@@ -222,8 +289,13 @@ def main() -> None:
             print(f"Livro '{title}' (book_id={book_id}) já está em 'MEC Livros'. Nada novo a baixar.")
             return
 
-    print(f"Gerando EPUB para empréstimo ativo: {title} (book_id={book_id})")
+    print(f"Buscando manifesto para empréstimo ativo: {title} (book_id={book_id})")
     manifest = fetch_manifest(base_url, token, book_id)
+
+    # Caso o título do manifesto seja mais completo, prioriza o título extraído anteriormente
+    author = extract_author(rental, manifest)
+    filename = build_epub_filename(title, author, book_id)
+    print(f"Gerando EPUB como: {filename}")
 
     reading_order = manifest.get("readingOrder", [])
     resources = manifest.get("resources", [])
@@ -260,12 +332,11 @@ def main() -> None:
     if not toc_entries:
         toc_entries = [(f"Parte {i + 1}", href) for i, (_, href, _) in enumerate(spine_items)]
 
-    safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
-    epub_path = Path("build") / f"{safe_filename}.epub"
+    epub_path = Path("build") / filename
     write_epub(epub_path, title, files_in_oebps, spine_items, resource_items, toc_entries)
 
     file_id = upload_epub_to_mec_folder(drive_service, epub_path, mec_folder_id, book_id)
-    print(f"EPUB salvo em 'MEC Livros' (file_id={file_id}).")
+    print(f"EPUB salvo em 'MEC Livros' como '{filename}' (file_id={file_id}).")
 
 
 if __name__ == "__main__":
