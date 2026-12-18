@@ -114,7 +114,7 @@ jobs:
           downloader = MediaIoBaseDownload(fh, request)
           done = False
           while not done:
-              _, done = downloader.next_bytes()
+              _, done = downloader.next_chunk()
 
           os.makedirs("dist", exist_ok=True)
           out_epub_path = os.path.join("dist", safe_name)
