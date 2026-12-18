@@ -103,23 +103,23 @@ jobs:
 
           safe_name = slug_filename(active["name"])
           clean_title = unidecode(active["name"][:-5]).strip()
-          file_id = active["id"]
-          updated_ts = active.get("modifiedTime") or (
-              datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          )
           feed_ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-          request = drive.files().get_media(fileId=file_id)
+          request = drive.files().get_media(fileId=active["id"])
           fh = io.BytesIO()
           downloader = MediaIoBaseDownload(fh, request)
           done = False
           while not done:
               _, done = downloader.next_chunk()
 
+          epub_bytes = fh.getvalue()
+          if not epub_bytes:
+              raise RuntimeError("O arquivo .epub baixado do Drive esta vazio.")
+
           os.makedirs("dist", exist_ok=True)
           out_epub_path = os.path.join("dist", safe_name)
           with open(out_epub_path, "wb") as out_f:
-              out_f.write(fh.getvalue())
+              out_f.write(epub_bytes)
 
           repo_slug = os.environ["REPO_SLUG"]
           release_tag = os.environ["RELEASE_TAG"]
@@ -130,14 +130,14 @@ jobs:
           opds_xml = (
               '<?xml version="1.0" encoding="utf-8"?>\n'
               '<feed xmlns="http://www.w3.org/2005/Atom">\n'
-              "  <id>urn:opds:mec-livros:gist</id>\n"
+              "  <id>urn:mec-livros:feed</id>\n"
               "  <title>MEC Livros</title>\n"
               f"  <updated>{feed_ts}</updated>\n"
               "  <entry>\n"
               f"    <title>{escape_xml(clean_title)}</title>\n"
-              f"    <id>urn:uuid:{escape_xml(file_id)}</id>\n"
-              f"    <updated>{escape_xml(updated_ts)}</updated>\n"
-              f'    <link rel="http://opds-spec.org/acquisition" href="{escape_xml(download_url)}" type="application/epub+zip"/>\n'
+              "    <id>urn:mec-livros:ativo</id>\n"
+              f"    <updated>{feed_ts}</updated>\n"
+              f'    <link rel="http://opds-spec.org/acquisition" href="{escape_xml(download_url)}" type="application/epub+zip" length="{len(epub_bytes)}"/>\n'
               "  </entry>\n"
               "</feed>\n"
           )
