@@ -28,8 +28,10 @@ jobs:
       - name: Fetch active EPUB from Drive and build OPDS feed
         id: fetch
         env:
-          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
-          MEC_FOLDER_ID: 1omkJpZ3DOW3WhzPDpwU5DU3vNh6TBRPx
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_MEC_FOLDER_ID: ${{ secrets.GDRIVE_MEC_FOLDER_ID }}
           REPO_SLUG: EngPedroCarvalho/mec-xteink-sync
           RELEASE_TAG: mec-ativo
         run: |
@@ -37,22 +39,34 @@ jobs:
           python - <<'PY'
           import datetime
           import io
-          import json
           import os
           import re
-          from google.oauth2 import service_account
+          from google.oauth2.credentials import Credentials as UserCredentials
           from googleapiclient.discovery import build
           from googleapiclient.http import MediaIoBaseDownload
           from unidecode import unidecode
 
-          creds_info = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
-          creds = service_account.Credentials.from_service_account_info(
-              creds_info,
+          client_id = (os.environ.get("GDRIVE_CLIENT_ID") or "").strip()
+          client_secret = (os.environ.get("GDRIVE_CLIENT_SECRET") or "").strip()
+          refresh_token = (os.environ.get("GDRIVE_REFRESH_TOKEN") or "").strip()
+
+          if not (client_id and client_secret and refresh_token):
+              raise RuntimeError("Faltam GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET ou GDRIVE_REFRESH_TOKEN nos secrets.")
+
+          creds = UserCredentials(
+              token=None,
+              refresh_token=refresh_token,
+              token_uri="https://oauth2.googleapis.com/token",
+              client_id=client_id,
+              client_secret=client_secret,
               scopes=["https://www.googleapis.com/auth/drive.readonly"]
           )
           drive = build("drive", "v3", credentials=creds)
 
-          folder_id = os.environ["MEC_FOLDER_ID"]
+          folder_id = (os.environ.get("GDRIVE_MEC_FOLDER_ID") or "").strip()
+          if not folder_id:
+              raise RuntimeError("Falta GDRIVE_MEC_FOLDER_ID nos secrets.")
+
           query = f"'{folder_id}' in parents and trashed = false"
           res = drive.files().list(
               q=query,
@@ -66,7 +80,7 @@ jobs:
           ]
 
           if not epub_files:
-              raise RuntimeError("Nenhum arquivo .epub encontrado na pasta MEC Livros do Drive.")
+              raise RuntimeError("Nenhum arquivo .epub encontrado na pasta do Drive.")
 
           epub_files.sort(key=lambda x: x.get("modifiedTime", ""), reverse=True)
           active = epub_files[0]
