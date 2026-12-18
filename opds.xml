@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>urn:opds:mec-livros:static</id>
+  <title>MEC Livros</title>
+  <updated>2026-12-17T23:40:22Z</updated>
+  <author><name>MEC Livros Sync</name></author>
+  <entry>
+    <title>Contrapropostas Pedagógicas para uma Educação Antirracista e Decolonial</title>
+    <id>urn:uuid:1KkARODzCUke2HKaooIKR7mj1s-f0Bjl8</id>
+    <updated>2026-12-17T22:26:14Z</updated>
+    <content type="text">Contrapropostas Pedagógicas para uma Educação Antirracista e Decolonial.epub</content>
+    <link rel="http://opds-spec.org/acquisition" href="https://drive.google.com/uc?export=download&amp;id=1KkARODzCUke2HKaooIKR7mj1s-f0Bjl8" type="application/epub+zip" length="1036759"/>
+  </entry>
+</feed>
