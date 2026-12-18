@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
-  <id>urn:opds:mec-livros:pages</id>
+  <id>urn:opds:mec-livros:gist</id>
   <title>MEC Livros</title>
-  <updated>2026-12-18T00:18:00Z</updated>
+  <updated>2026-12-18T00:20:00Z</updated>
   <entry>
     <title>Contrapropostas Pedagogicas para uma Educacao Antirracista e Decolonial</title>
     <id>urn:uuid:1KkARODzCUke2HKaooIKR7mj1s-f0Bjl8</id>
