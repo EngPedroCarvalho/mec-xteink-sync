@@ -40,7 +40,6 @@ jobs:
           import datetime
           import io
           import os
-          import re
           from google.oauth2.credentials import Credentials as UserCredentials
           from googleapiclient.discovery import build
           from googleapiclient.http import MediaIoBaseDownload
@@ -84,13 +83,6 @@ jobs:
           epub_files.sort(key=lambda x: x.get("modifiedTime", ""), reverse=True)
           active = epub_files[0]
 
-          def slug_filename(filename: str) -> str:
-              stem = filename[:-5]
-              ascii_stem = unidecode(stem)
-              clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", ascii_stem).strip("-")
-              clean_stem = re.sub(r"-{2,}", "-", clean_stem)
-              return f"{clean_stem or 'livro-mec'}.epub"
-
           def escape_xml(text: str) -> str:
               return (
                   str(text or "")
@@ -101,7 +93,7 @@ jobs:
                   .replace("'", "&apos;")
               )
 
-          safe_name = slug_filename(active["name"])
+          safe_name = "livro-ativo.epub"
           clean_title = unidecode(active["name"][:-5]).strip()
           feed_ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
