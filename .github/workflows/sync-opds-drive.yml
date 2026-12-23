@@ -48,6 +48,7 @@ jobs:
           gist_token = os.environ["GIST_TOKEN2"].strip()
 
           ALLOWED_EXT = (".epub", ".txt", ".pdf", ".mobi")
+          CHUNK_SIZE = 18
           now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
@@ -151,26 +152,28 @@ jobs:
               ET.fromstring(xml_text.encode("utf-8"))
               return xml_text
 
-          gist_req = urllib.request.Request(
-              f"https://api.github.com/gists/{gist_id}",
-              headers={
-                  "Authorization": f"Bearer {gist_token}",
-                  "Accept": "application/vnd.github+json",
-                  "User-Agent": "CrossPoint-OPDS-Sync/1.0",
-              },
-          )
-          with urllib.request.urlopen(gist_req, timeout=30) as r:
-              gist_info = json.loads(r.read().decode("utf-8"))
-          owner = gist_info.get("owner", {}).get("login", "EngPedroCarvalho")
-          mec_raw = f"https://gist.githubusercontent.com/{owner}/{gist_id}/raw/opds_mec_livros.xml"
+          def files_to_entries(files: list[dict]) -> list[str]:
+              out = []
+              for item in files:
+                  raw_id = str(item.get("id", ""))
+                  iid = urllib.parse.quote(raw_id, safe="")
+                  orig = str(item.get("name", ""))
+                  title = sax.escape(ascii_title(orig, strip_ext=True))
+                  mime = sax.escape(guess_mime(orig))
+                  dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
+                  out.append(
+                      "  <entry>\n"
+                      f"    <title>{title}</title>\n"
+                      f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
+                      f"    <updated>{now_iso}</updated>\n"
+                      f'    <link rel="http://opds-spec.org/acquisition" href="{dl_url}" type="{mime}"/>\n'
+                      "  </entry>"
+                  )
+              return out
 
           root_title, root_items = fetch_folder_items(root_id)
           mec_title, mec_items = fetch_folder_items(mec_id)
 
-          root_folders = sorted(
-              [i for i in root_items if i.get("type") == "folder"],
-              key=lambda x: str(x.get("name", "")).lower(),
-          )
           root_files = sorted(
               [i for i in root_items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
               key=lambda x: str(x.get("name", "")).lower(),
@@ -180,72 +183,22 @@ jobs:
               key=lambda x: str(x.get("name", "")).lower(),
           )
 
-          root_entries = []
-          for f in root_folders:
-              fid = str(f.get("id", ""))
-              fname = ascii_title(f.get("name", "")) or "Pasta"
-              href = mec_raw if fid == mec_id else ""
-              if href:
-                  root_entries.append(
-                      "  <entry>\n"
-                      f"    <title>{sax.escape(fname)}</title>\n"
-                      f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
-                      f"    <updated>{now_iso}</updated>\n"
-                      f'    <link rel="subsection" href="{sax.escape(href)}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>\n'
-                      "  </entry>"
-                  )
+          print(f"Total raiz: {len(root_files)} | Total MEC Livros: {len(mec_files)}")
 
-          for item in root_files:
-              raw_id = str(item.get("id", ""))
-              iid = urllib.parse.quote(raw_id, safe="")
-              orig = str(item.get("name", ""))
-              title = sax.escape(ascii_title(orig, strip_ext=True))
-              mime = sax.escape(guess_mime(orig))
-              dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
-              root_entries.append(
-                  "  <entry>\n"
-                  f"    <title>{title}</title>\n"
-                  f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
-                  f"    <updated>{now_iso}</updated>\n"
-                  f'    <link rel="http://opds-spec.org/acquisition" href="{dl_url}" type="{mime}"/>\n'
-                  "  </entry>"
-              )
+          gist_files = {
+              "opds_drive.xml": {"content": build_feed("urn:opds:google-drive:gist", root_title, files_to_entries(root_files))},
+              "opds_mec_livros.xml": {"content": build_feed("urn:opds:mec-livros:gist", mec_title, files_to_entries(mec_files))},
+          }
 
-          mec_entries = []
-          for item in mec_files:
-              raw_id = str(item.get("id", ""))
-              iid = urllib.parse.quote(raw_id, safe="")
-              orig = str(item.get("name", ""))
-              title = sax.escape(ascii_title(orig, strip_ext=True))
-              mime = sax.escape(guess_mime(orig))
-              dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
-              mec_entries.append(
-                  "  <entry>\n"
-                  f"    <title>{title}</title>\n"
-                  f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
-                  f"    <updated>{now_iso}</updated>\n"
-                  f'    <link rel="http://opds-spec.org/acquisition" href="{dl_url}" type="{mime}"/>\n'
-                  "  </entry>"
-              )
-
-          print(f"=== {root_title}: {len(root_folders)} pastas, {len(root_files)} livros ===")
-          for f in root_files:
-              print(f"  [FILE] {f.get('name', '')}")
-
-          print(f"=== {mec_title}: {len(mec_files)} livros ===")
-          for f in mec_files:
-              print(f"  [FILE] {f.get('name', '')}")
-
-          drive_xml = build_feed("urn:opds:google-drive:gist", root_title, root_entries)
-          mec_xml = build_feed("urn:opds:mec-livros:gist", mec_title, mec_entries)
-
-          patch_body = json.dumps({
-              "files": {
-                  "opds_drive.xml": {"content": drive_xml},
-                  "opds_mec_livros.xml": {"content": mec_xml},
+          parts = [root_files[i:i + CHUNK_SIZE] for i in range(0, len(root_files), CHUNK_SIZE)] or [[]]
+          for idx, part in enumerate(parts, start=1):
+              fname = f"opds_drive_parte_{idx}.xml"
+              gist_files[fname] = {
+                  "content": build_feed(f"urn:opds:google-drive:parte:{idx}", f"{root_title} ({idx})", files_to_entries(part))
               }
-          }).encode("utf-8")
+              print(f"  {fname}: {len(part)} livros")
 
+          patch_body = json.dumps({"files": gist_files}).encode("utf-8")
           patch_req = urllib.request.Request(
               f"https://api.github.com/gists/{gist_id}",
               data=patch_body,
@@ -261,5 +214,5 @@ jobs:
               if r.status not in (200, 201):
                   raise RuntimeError(f"Falha ao atualizar Gist: HTTP {r.status}")
 
-          print("Gist atualizado com lista completa.")
+          print("Gist atualizado com sucesso.")
           EOF
