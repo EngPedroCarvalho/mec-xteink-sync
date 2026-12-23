@@ -100,6 +100,64 @@ def extract_title(item: dict, fallback_id: str) -> str:
     return f"Livro_{fallback_id}" if fallback_id else "Livro_MEC"
 
 
+def _first_non_empty_str(sources: list[dict], keys: tuple[str, ...]) -> str:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k in keys:
+            val = src.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, list) and val:
+                first = val[0]
+                if isinstance(first, str) and first.strip():
+                    return first.strip()
+                if isinstance(first, dict):
+                    nested = first.get("name") or first.get("title") or first.get("label")
+                    if isinstance(nested, str) and nested.strip():
+                        return nested.strip()
+            if isinstance(val, dict):
+                nested = val.get("name") or val.get("title") or val.get("label")
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
+    return ""
+
+
+def extract_metadata(rental: dict, manifest: dict) -> tuple[str, str, str]:
+    meta_block = manifest.get("metadata") if isinstance(manifest.get("metadata"), dict) else {}
+    book_block = rental.get("book") if isinstance(rental.get("book"), dict) else {}
+    sources = [meta_block, manifest, book_block, rental]
+
+    author = _first_non_empty_str(
+        sources,
+        ("author", "authors", "creator", "creators", "autor", "autores", "writer"),
+    )
+    publisher = _first_non_empty_str(
+        sources,
+        ("publisher", "publishers", "editora", "imprint", "editorial"),
+    )
+    raw_date = _first_non_empty_str(
+        sources,
+        (
+            "published",
+            "published_at",
+            "publishedAt",
+            "publication_year",
+            "publicationYear",
+            "year",
+            "ano",
+            "ano_publicacao",
+            "release_year",
+            "date",
+            "issued",
+        ),
+    )
+
+    year_match = re.search(r"\b(1[5-9]\d{2}|20\d{2})\b", raw_date)
+    year = year_match.group(1) if year_match else raw_date
+    return author, publisher, year
+
+
 def extract_webpub_id(manifest: dict) -> str:
     links = manifest.get("links")
     if isinstance(links, list):
@@ -220,6 +278,13 @@ def download_resource(
 ) -> bytes:
     headers = build_headers(token, base_url)
     stripped = raw_href.strip()
+    if stripped.startswith(("http://", "https://")):
+        resp = requests.get(stripped, headers=headers, timeout=60)
+        resp.raise_for_status()
+        if resp.content:
+            return resp.content
+        raise RuntimeError(f"Capa/recurso vazio em {stripped}")
+
     no_lead = stripped.lstrip("/")
     no_oebps = no_lead[6:] if no_lead.lower().startswith("oebps/") else no_lead
     encoded_no_lead = quote(no_lead, safe="")
@@ -258,6 +323,58 @@ def download_resource(
     raise RuntimeError(f"Falha ao baixar '{raw_href}': {attempts_log[-1] if attempts_log else 'sem resposta'}")
 
 
+def fetch_cover_bytes(
+    base_url: str,
+    token: str,
+    book_id: str,
+    webpub_id: str,
+    rental_id: str,
+    rental: dict,
+    manifest: dict,
+    resources: list[dict],
+    files_in_oebps: dict[str, bytes],
+) -> tuple[bytes | None, str | None]:
+    # 1. Procura recurso de capa explícito no manifesto (rel="cover")
+    for container in (resources, manifest.get("links") if isinstance(manifest.get("links"), list) else []):
+        for item in container:
+            if not isinstance(item, dict):
+                continue
+            rel = item.get("rel")
+            rels = rel if isinstance(rel, list) else [rel]
+            rels_low = {str(r).lower() for r in rels if r}
+            if "cover" in rels_low or "cover-image" in rels_low:
+                href = str(item.get("href") or item.get("url") or "").strip()
+                mime = str(item.get("type") or item.get("mediaType") or "").strip() or None
+                if href:
+                    clean_href = href.lstrip("/")
+                    if clean_href in files_in_oebps:
+                        return files_in_oebps[clean_href], mime
+                    try:
+                        return download_resource(base_url, token, book_id, webpub_id, rental_id, href), mime
+                    except Exception as exc:
+                        print(f"Aviso: falha ao baixar capa via manifesto ({href}): {exc}")
+
+    # 2. Procura URL de capa nos campos do empréstimo / livro
+    book_block = rental.get("book") if isinstance(rental.get("book"), dict) else {}
+    for src in (rental, book_block, manifest):
+        if not isinstance(src, dict):
+            continue
+        for key in ("cover_url", "coverUrl", "cover", "thumbnail", "thumbnail_url", "image", "imagem_capa", "capa"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                try:
+                    return download_resource(base_url, token, book_id, webpub_id, rental_id, val.strip()), None
+                except Exception as exc:
+                    print(f"Aviso: falha ao baixar capa via campo '{key}': {exc}")
+
+    # 3. Fallback para primeira imagem já baixada em files_in_oebps
+    for href, blob in files_in_oebps.items():
+        if href.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            return blob, None
+
+    return None, None
+
+
 def main() -> None:
     base_url = resolve_base_url()
     token = (os.environ.get("MEC_AUTH_TOKEN") or "").strip()
@@ -292,6 +409,8 @@ def main() -> None:
     print(f"Gerando EPUB para empréstimo ativo: {title} (book_id={book_id})")
     manifest = fetch_manifest(base_url, token, book_id)
     webpub_id = extract_webpub_id(manifest)
+    author, publisher, published_year = extract_metadata(rental, manifest)
+    print(f"Metadados: autor='{author}', editora='{publisher}', ano='{published_year}'")
     print(f"Estrutura do manifesto: {summarize_structure(manifest)}")
     print(f"WebPub ID extraído: {webpub_id or '(não encontrado)'}")
 
@@ -328,6 +447,19 @@ def main() -> None:
             )
         resource_items.append((f"res_{idx}", clean_href, media_type))
 
+    cover_bytes, cover_mime = fetch_cover_bytes(
+        base_url,
+        token,
+        book_id,
+        webpub_id,
+        rental_id,
+        rental,
+        manifest,
+        resources,
+        files_in_oebps,
+    )
+    print(f"Capa encontrada: {'sim (' + str(len(cover_bytes)) + ' bytes)' if cover_bytes else 'não'}")
+
     toc_entries = [
         (
             str(entry.get("title") or entry.get("label") or f"Capítulo {i + 1}"),
@@ -346,7 +478,19 @@ def main() -> None:
 
     safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
     epub_path = Path("build") / f"{safe_filename}.epub"
-    write_epub(epub_path, title, files_in_oebps, spine_items, resource_items, toc_entries)
+    write_epub(
+        epub_path,
+        title,
+        files_in_oebps,
+        spine_items,
+        resource_items,
+        toc_entries,
+        author=author,
+        publisher=publisher,
+        published_year=published_year,
+        cover_bytes=cover_bytes,
+        cover_mime=cover_mime,
+    )
 
     file_id = upload_epub_to_folder(drive_service, epub_path, books_folder_id, book_id)
     print(f"EPUB salvo diretamente na pasta 'Livros' (file_id={file_id}).")
