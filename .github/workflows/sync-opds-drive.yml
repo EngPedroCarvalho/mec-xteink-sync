@@ -2,8 +2,8 @@ name: Sync OPDS Drive Gist
 
 on:
   schedule:
-    - cron: "0 */3 * * *"   # A cada 3 horas (UTC)
-  workflow_dispatch: {}        # Permite rodar manualmente quando quiser
+    - cron: "0 */3 * * *"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Generate OPDS XMLs and update Gist
+      - name: Build clean OPDS XMLs and update Gist
         env:
           APPS_SCRIPT_EXEC_URL: ${{ secrets.APPS_SCRIPT_EXEC_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -32,8 +32,10 @@ jobs:
           python3 - <<'EOF'
           import json
           import os
+          import re
           import urllib.parse
           import urllib.request
+          import xml.etree.ElementTree as ET
           import xml.sax.saxutils as sax
 
           base_url = os.environ["APPS_SCRIPT_EXEC_URL"].strip()
@@ -65,6 +67,10 @@ jobs:
                   raise RuntimeError(f"Resposta não-JSON para folderId={folder_id}: {raw[:200]!r}")
               return json.loads(raw)
 
+          def clean_title(name: str) -> str:
+              # Remove caracteres de controle que quebram parsers XML simples
+              return re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(name)).strip()
+
           def guess_mime(name: str) -> str:
               low = name.lower()
               if low.endswith(".epub"):
@@ -75,10 +81,21 @@ jobs:
                   return "application/x-mobipocket-ebook"
               return "text/plain; charset=utf-8"
 
-          def build_feed_xml(folder_id: str, payload: dict, mec_raw_url: str | None = None, self_raw_url: str | None = None) -> str:
-              title = sax.escape(str(payload.get("folder", "Livros")))
-              items = payload.get("items", [])
+          def build_minimal_feed(feed_id: str, title: str, entries_xml: list[str]) -> str:
+              xml_text = (
+                  '<?xml version="1.0" encoding="UTF-8"?>\n'
+                  '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+                  f'  <id>urn:uuid:{sax.escape(feed_id)}</id>\n'
+                  f'  <title>{sax.escape(clean_title(title))}</title>\n'
+                  + "\n".join(entries_xml)
+                  + "\n</feed>\n"
+              )
+              # Valida sintaxe XML antes de enviar ao Gist
+              ET.fromstring(xml_text.encode("utf-8"))
+              return xml_text
 
+          def build_entries(payload: dict, mec_raw_url: str | None = None) -> tuple[list[str], list[str], list[str]]:
+              items = payload.get("items", [])
               folders = [i for i in items if i.get("type") == "folder"]
               files = [
                   i for i in items
@@ -89,72 +106,39 @@ jobs:
               files.sort(key=lambda x: str(x.get("name", "")).lower())
 
               entries = []
+              dir_names = []
+              file_names = []
 
               for f in folders:
                   fid = str(f.get("id", ""))
-                  fname = str(f.get("name", ""))
+                  fname = clean_title(f.get("name", ""))
+                  dir_names.append(fname)
                   if fid == mec_id and mec_raw_url:
                       entries.append(
                           "  <entry>\n"
                           f"    <title>{sax.escape(fname)}</title>\n"
                           f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
-                          '    <content type="text">Pasta</content>\n'
                           f'    <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="{sax.escape(mec_raw_url)}" />\n'
-                          "  </entry>"
-                      )
-                  else:
-                      entries.append(
-                          "  <entry>\n"
-                          f"    <title>{sax.escape(fname)}</title>\n"
-                          f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
-                          '    <content type="text">Pasta no Google Drive</content>\n'
                           "  </entry>"
                       )
 
               for item in files:
                   raw_id = str(item.get("id", ""))
                   iid = urllib.parse.quote(raw_id, safe="")
-                  name = str(item.get("name", ""))
-                  size = sax.escape(str(item.get("size", "")))
-                  mime = sax.escape(guess_mime(name))
+                  fname = clean_title(item.get("name", ""))
+                  file_names.append(fname)
+                  mime = sax.escape(guess_mime(fname))
                   dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
 
                   entries.append(
                       "  <entry>\n"
-                      f"    <title>{sax.escape(name)}</title>\n"
+                      f"    <title>{sax.escape(fname)}</title>\n"
                       f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
-                      f"    <summary>{size}</summary>\n"
                       f'    <link rel="http://opds-spec.org/acquisition" type="{mime}" href="{dl_url}" />\n'
                       "  </entry>"
                   )
 
-              extra_links = ""
-              if self_raw_url:
-                  extra_links = f'  <link rel="self" href="{sax.escape(self_raw_url)}" type="application/atom+xml;profile=opds-catalog;kind=navigation" />\n'
-
-              return (
-                  '<?xml version="1.0" encoding="UTF-8"?>\n'
-                  '<feed xmlns="http://www.w3.org/2005/Atom">\n'
-                  f"  <id>urn:uuid:{sax.escape(folder_id)}</id>\n"
-                  f"  <title>{title}</title>\n"
-                  + extra_links
-                  + "\n".join(entries)
-                  + "\n</feed>\n"
-              )
-
-          def print_summary(label: str, payload: dict) -> None:
-              items = payload.get("items", [])
-              folders = sorted([i.get("name", "") for i in items if i.get("type") == "folder"], key=str.lower)
-              files = sorted(
-                  [i for i in items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
-                  key=lambda x: str(x.get("name", "")).lower(),
-              )
-              print(f"=== {label}: {len(folders)} pastas, {len(files)} livros ===")
-              for d in folders:
-                  print(f"  [DIR] {d}")
-              for f in files:
-                  sz = f.get("size", "")
-                  print(f"  [FILE] {f.get('name', '')}" + (f" ({sz})" if sz else ""))
+              return entries, dir_names, file_names
 
           gist_req = urllib.request.Request(
               f"https://api.github.com/gists/{gist_id}",
@@ -167,18 +151,26 @@ jobs:
           with urllib.request.urlopen(gist_req, timeout=30) as r:
               gist_info = json.loads(r.read().decode("utf-8"))
           owner = gist_info.get("owner", {}).get("login", "EngPedroCarvalho")
-
-          drive_raw = f"https://gist.githubusercontent.com/{owner}/{gist_id}/raw/opds_drive.xml"
           mec_raw = f"https://gist.githubusercontent.com/{owner}/{gist_id}/raw/opds_mec_livros.xml"
 
           root_payload = fetch_folder_json(root_id)
           mec_payload = fetch_folder_json(mec_id)
 
-          print_summary("Livros (raiz)", root_payload)
-          print_summary("MEC Livros", mec_payload)
+          root_entries, root_dirs, root_files = build_entries(root_payload, mec_raw_url=mec_raw)
+          mec_entries, mec_dirs, mec_files = build_entries(mec_payload, mec_raw_url=None)
 
-          drive_xml = build_feed_xml(root_id, root_payload, mec_raw_url=mec_raw, self_raw_url=drive_raw)
-          mec_xml = build_feed_xml(mec_id, mec_payload, mec_raw_url=None, self_raw_url=mec_raw)
+          print(f"=== Livros (raiz): {len(root_dirs)} pastas, {len(root_files)} livros ===")
+          for d in root_dirs:
+              print(f"  [DIR] {d}")
+          for f in root_files:
+              print(f"  [FILE] {f}")
+
+          print(f"=== MEC Livros: {len(mec_dirs)} pastas, {len(mec_files)} livros ===")
+          for f in mec_files:
+              print(f"  [FILE] {f}")
+
+          drive_xml = build_minimal_feed(root_id, root_payload.get("folder", "Livros"), root_entries)
+          mec_xml = build_minimal_feed(mec_id, mec_payload.get("folder", "MEC Livros"), mec_entries)
 
           patch_body = json.dumps({
               "files": {
@@ -202,5 +194,5 @@ jobs:
               if r.status not in (200, 201):
                   raise RuntimeError(f"Falha ao atualizar Gist: HTTP {r.status}")
 
-          print("Gist atualizado com sucesso: opds_drive.xml e opds_mec_livros.xml")
+          print("Gist atualizado e validado com sucesso.")
           EOF
