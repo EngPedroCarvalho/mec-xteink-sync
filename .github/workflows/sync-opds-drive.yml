@@ -1,0 +1,207 @@
+name: Sync OPDS Drive Gist
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"   # A cada 3 horas (UTC)
+  workflow_dispatch: {}        # Permite rodar manualmente quando quiser
+
+permissions:
+  contents: read
+
+jobs:
+  sync-gist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate OPDS XMLs and update Gist
+        env:
+          APPS_SCRIPT_EXEC_URL: ${{ secrets.APPS_SCRIPT_EXEC_URL }}
+          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          DRIVE_ROOT_FOLDER_ID: ${{ secrets.DRIVE_ROOT_FOLDER_ID }}
+          DRIVE_MEC_FOLDER_ID: ${{ secrets.DRIVE_MEC_FOLDER_ID }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+          import xml.sax.saxutils as sax
+
+          base_url = os.environ["APPS_SCRIPT_EXEC_URL"].strip()
+          token = os.environ["APPS_SCRIPT_TOKEN"].strip()
+          root_id = os.environ["DRIVE_ROOT_FOLDER_ID"].strip()
+          mec_id = os.environ.get("DRIVE_MEC_FOLDER_ID", "1omkJpZ3DOW3WhzPDpwU5DU3vNh6TBRPx").strip()
+          gist_id = os.environ["GIST_ID"].strip()
+          gist_token = os.environ["GIST_TOKEN"].strip()
+
+          ALLOWED_EXT = (".epub", ".txt", ".pdf", ".mobi")
+
+          def fetch_folder_json(folder_id: str) -> dict:
+              query = urllib.parse.urlencode({
+                  "action": "list",
+                  "token": token,
+                  "folderId": folder_id,
+              })
+              url = f"{base_url}?{query}"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "CrossPoint-OPDS-Sync/1.0",
+                      "Accept": "application/json,text/plain,*/*",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=45) as resp:
+                  raw = resp.read().decode("utf-8", errors="replace").strip()
+              if not (raw.startswith("{") or raw.startswith("[")):
+                  raise RuntimeError(f"Resposta não-JSON para folderId={folder_id}: {raw[:200]!r}")
+              return json.loads(raw)
+
+          def guess_mime(name: str) -> str:
+              low = name.lower()
+              if low.endswith(".epub"):
+                  return "application/epub+zip"
+              if low.endswith(".pdf"):
+                  return "application/pdf"
+              if low.endswith(".mobi"):
+                  return "application/x-mobipocket-ebook"
+              return "text/plain; charset=utf-8"
+
+          def build_feed_xml(folder_id: str, payload: dict, mec_raw_url: str | None = None, self_raw_url: str | None = None) -> str:
+              title = sax.escape(str(payload.get("folder", "Livros")))
+              items = payload.get("items", [])
+
+              folders = [i for i in items if i.get("type") == "folder"]
+              files = [
+                  i for i in items
+                  if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)
+              ]
+
+              folders.sort(key=lambda x: str(x.get("name", "")).lower())
+              files.sort(key=lambda x: str(x.get("name", "")).lower())
+
+              entries = []
+
+              for f in folders:
+                  fid = str(f.get("id", ""))
+                  fname = str(f.get("name", ""))
+                  if fid == mec_id and mec_raw_url:
+                      entries.append(
+                          "  <entry>\n"
+                          f"    <title>{sax.escape(fname)}</title>\n"
+                          f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
+                          '    <content type="text">Pasta</content>\n'
+                          f'    <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="{sax.escape(mec_raw_url)}" />\n'
+                          "  </entry>"
+                      )
+                  else:
+                      entries.append(
+                          "  <entry>\n"
+                          f"    <title>{sax.escape(fname)}</title>\n"
+                          f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
+                          '    <content type="text">Pasta no Google Drive</content>\n'
+                          "  </entry>"
+                      )
+
+              for item in files:
+                  raw_id = str(item.get("id", ""))
+                  iid = urllib.parse.quote(raw_id, safe="")
+                  name = str(item.get("name", ""))
+                  size = sax.escape(str(item.get("size", "")))
+                  mime = sax.escape(guess_mime(name))
+                  dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
+
+                  entries.append(
+                      "  <entry>\n"
+                      f"    <title>{sax.escape(name)}</title>\n"
+                      f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
+                      f"    <summary>{size}</summary>\n"
+                      f'    <link rel="http://opds-spec.org/acquisition" type="{mime}" href="{dl_url}" />\n'
+                      "  </entry>"
+                  )
+
+              extra_links = ""
+              if self_raw_url:
+                  extra_links = f'  <link rel="self" href="{sax.escape(self_raw_url)}" type="application/atom+xml;profile=opds-catalog;kind=navigation" />\n'
+
+              return (
+                  '<?xml version="1.0" encoding="UTF-8"?>\n'
+                  '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+                  f"  <id>urn:uuid:{sax.escape(folder_id)}</id>\n"
+                  f"  <title>{title}</title>\n"
+                  + extra_links
+                  + "\n".join(entries)
+                  + "\n</feed>\n"
+              )
+
+          def print_summary(label: str, payload: dict) -> None:
+              items = payload.get("items", [])
+              folders = sorted([i.get("name", "") for i in items if i.get("type") == "folder"], key=str.lower)
+              files = sorted(
+                  [i for i in items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
+                  key=lambda x: str(x.get("name", "")).lower(),
+              )
+              print(f"=== {label}: {len(folders)} pastas, {len(files)} livros ===")
+              for d in folders:
+                  print(f"  [DIR] {d}")
+              for f in files:
+                  sz = f.get("size", "")
+                  print(f"  [FILE] {f.get('name', '')}" + (f" ({sz})" if sz else ""))
+
+          # Busca Gist para descobrir o login do dono e montar URLs raw estáveis
+          gist_req = urllib.request.Request(
+              f"https://api.github.com/gists/{gist_id}",
+              headers={
+                  "Authorization": f"Bearer {gist_token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "CrossPoint-OPDS-Sync/1.0",
+              },
+          )
+          with urllib.request.urlopen(gist_req, timeout=30) as r:
+              gist_info = json.loads(r.read().decode("utf-8"))
+          owner = gist_info.get("owner", {}).get("login", "EngPedroCarvalho")
+
+          drive_raw = f"https://gist.githubusercontent.com/{owner}/{gist_id}/raw/opds_drive.xml"
+          mec_raw = f"https://gist.githubusercontent.com/{owner}/{gist_id}/raw/opds_mec_livros.xml"
+
+          root_payload = fetch_folder_json(root_id)
+          mec_payload = fetch_folder_json(mec_id)
+
+          print_summary("Livros (raiz)", root_payload)
+          print_summary("MEC Livros", mec_payload)
+
+          drive_xml = build_feed_xml(root_id, root_payload, mec_raw_url=mec_raw, self_raw_url=drive_raw)
+          mec_xml = build_feed_xml(mec_id, mec_payload, mec_raw_url=None, self_raw_url=mec_raw)
+
+          patch_body = json.dumps({
+              "files": {
+                  "opds_drive.xml": {"content": drive_xml},
+                  "opds_mec_livros.xml": {"content": mec_xml},
+              }
+          }).encode("utf-8")
+
+          patch_req = urllib.request.Request(
+              f"https://api.github.com/gists/{gist_id}",
+              data=patch_body,
+              method="PATCH",
+              headers={
+                  "Authorization": f"Bearer {gist_token}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "User-Agent": "CrossPoint-OPDS-Sync/1.0",
+              },
+          )
+          with urllib.request.urlopen(patch_req, timeout=30) as r:
+              if r.status not in (200, 201):
+                  raise RuntimeError(f"Falha ao atualizar Gist: HTTP {r.status}")
+
+          print("Gist atualizado com sucesso: opds_drive.xml e opds_mec_livros.xml")
+          EOF
