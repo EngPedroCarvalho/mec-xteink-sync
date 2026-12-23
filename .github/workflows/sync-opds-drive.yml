@@ -1,4 +1,4 @@
-name: Sync OPDS Drive Gist
+name: Sync OPDS Drive Release and Gist
 
 on:
   schedule:
@@ -6,10 +6,10 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  sync-gist:
+  sync-drive:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,47 +20,76 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build full OPDS XMLs and update Gist
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install google-api-python-client google-auth requests unidecode
+
+      - name: Fetch books from Drive, upload Release assets and build OPDS XMLs
+        id: build_opds
         env:
-          APPS_SCRIPT_EXEC_URL: ${{ secrets.APPS_SCRIPT_EXEC_URL }}
-          APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           DRIVE_ROOT_FOLDER_ID: ${{ secrets.DRIVE_ROOT_FOLDER_ID }}
           DRIVE_MEC_FOLDER_ID: ${{ secrets.DRIVE_MEC_FOLDER_ID }}
-          GIST_ID2: ${{ secrets.GIST_ID2 }}
-          GIST_TOKEN2: ${{ secrets.GIST_TOKEN2 }}
+          REPO_SLUG: EngPedroCarvalho/mec-xteink-sync
+          RELEASE_TAG: drive-livros
         run: |
-          python3 - <<'EOF'
+          set -euo pipefail
+          python - <<'PY'
           import datetime as dt
+          import io
           import json
           import os
           import re
-          import unicodedata
           import urllib.parse
-          import urllib.request
-          import xml.etree.ElementTree as ET
-          import xml.sax.saxutils as sax
+          from google.oauth2.credentials import Credentials as UserCredentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+          from unidecode import unidecode
 
-          base_url = os.environ["APPS_SCRIPT_EXEC_URL"].strip()
-          token = os.environ["APPS_SCRIPT_TOKEN"].strip()
-          root_id = os.environ["DRIVE_ROOT_FOLDER_ID"].strip()
-          mec_id = os.environ.get("DRIVE_MEC_FOLDER_ID", "1omkJpZ3DOW3WhzPDpwU5DU3vNh6TBRPx").strip()
-          gist_id = os.environ["GIST_ID2"].strip()
-          gist_token = os.environ["GIST_TOKEN2"].strip()
+          client_id = (os.environ.get("GDRIVE_CLIENT_ID") or "").strip()
+          client_secret = (os.environ.get("GDRIVE_CLIENT_SECRET") or "").strip()
+          refresh_token = (os.environ.get("GDRIVE_REFRESH_TOKEN") or "").strip()
+          root_id = (os.environ.get("DRIVE_ROOT_FOLDER_ID") or "17Lb1Yc21pgTX0bhf9HGt77o4YFtTXkHo").strip()
+          mec_id = (os.environ.get("DRIVE_MEC_FOLDER_ID") or "1omkJpZ3DOW3WhzPDpwU5DU3vNh6TBRPx").strip()
+          repo_slug = os.environ["REPO_SLUG"].strip()
+          release_tag = os.environ["RELEASE_TAG"].strip()
+
+          if not (client_id and client_secret and refresh_token):
+              raise RuntimeError("Faltam GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET ou GDRIVE_REFRESH_TOKEN nos secrets.")
+
+          creds = UserCredentials(
+              token=None,
+              refresh_token=refresh_token,
+              token_uri="https://oauth2.googleapis.com/token",
+              client_id=client_id,
+              client_secret=client_secret,
+          )
+          drive = build("drive", "v3", credentials=creds)
 
           ALLOWED_EXT = (".epub", ".txt", ".pdf", ".mobi")
           CHUNK_SIZE = 18
           now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
-          def ascii_title(name: str, strip_ext: bool = False) -> str:
-              s = str(name)
-              if strip_ext:
-                  for ext in ALLOWED_EXT:
-                      if s.lower().endswith(ext):
-                          s = s[:-len(ext)]
-                          break
-              s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
-              return re.sub(r"\s+", " ", s).strip()
+          def escape_xml(text: str) -> str:
+              return (
+                  str(text or "")
+                  .replace("&", "&amp;")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace('"', "&quot;")
+                  .replace("'", "&apos;")
+              )
+
+          def slug_asset_name(file_id: str, orig_name: str) -> str:
+              base, ext = os.path.splitext(orig_name)
+              ext = ext.lower() if ext.lower() in ALLOWED_EXT else ".epub"
+              clean_base = unidecode(base).lower()
+              clean_base = re.sub(r"[^a-z0-9]+", "-", clean_base).strip("-")[:48] or "livro"
+              short_id = re.sub(r"[^a-zA-Z0-9]", "", file_id)[-8:] or "id"
+              return f"{clean_base}-{short_id}{ext}"
 
           def guess_mime(name: str) -> str:
               low = name.lower()
@@ -72,147 +101,157 @@ jobs:
                   return "application/x-mobipocket-ebook"
               return "text/plain"
 
-          def extract_id_from_href(href: str, fallback: str) -> str:
-              parsed = urllib.parse.urlparse(href)
-              qs = urllib.parse.parse_qs(parsed.query)
-              for key in ("id", "folderId", "fileId"):
-                  if key in qs and qs[key]:
-                      return qs[key][0]
-              return fallback
+          def list_folder_files(folder_id: str) -> list[dict]:
+              items = []
+              page_token = None
+              while True:
+                  resp = drive.files().list(
+                      q=f"'{folder_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+                      fields="nextPageToken, files(id, name, size, modifiedTime, mimeType)",
+                      pageSize=100,
+                      pageToken=page_token,
+                  ).execute()
+                  for f in resp.get("files", []):
+                      if str(f.get("name", "")).lower().endswith(ALLOWED_EXT):
+                          items.append(f)
+                  page_token = resp.get("nextPageToken")
+                  if not page_token:
+                      break
+              items.sort(key=lambda x: str(x.get("name", "")).lower())
+              return items
 
-          def fetch_folder_items(folder_id: str) -> tuple[str, list[dict]]:
-              raw = ""
-              for action in ("list", "opds"):
-                  query = urllib.parse.urlencode({
-                      "action": action,
-                      "token": token,
-                      "folderId": folder_id,
-                  })
-                  req = urllib.request.Request(
-                      f"{base_url}?{query}",
-                      headers={
-                          "User-Agent": "CrossPoint-OPDS-Sync/1.0",
-                          "Accept": "application/json, application/atom+xml, text/xml, */*",
-                      },
-                  )
-                  with urllib.request.urlopen(req, timeout=45) as resp:
-                      raw = resp.read().decode("utf-8", errors="replace").strip()
+          def download_file_bytes(file_id: str) -> bytes:
+              req = drive.files().get_media(fileId=file_id)
+              fh = io.BytesIO()
+              dl = MediaIoBaseDownload(fh, req)
+              done = False
+              while not done:
+                  _, done = dl.next_chunk()
+              data = fh.getvalue()
+              if not data:
+                  raise RuntimeError(f"Arquivo vazio no Drive: {file_id}")
+              return data
 
-                  if raw.startswith("{") or raw.startswith("["):
-                      payload = json.loads(raw)
-                      return str(payload.get("folder", folder_id)), list(payload.get("items", []))
-
-                  if "<feed" in raw and "<error>" not in raw:
-                      root = ET.fromstring(raw.encode("utf-8"))
-                      title_el = root.find(f"{ATOM_NS}title")
-                      feed_title = (title_el.text or folder_id).strip() if title_el is not None else folder_id
-                      items = []
-                      for entry in root.findall(f"{ATOM_NS}entry"):
-                          t_el = entry.find(f"{ATOM_NS}title")
-                          entry_title = (t_el.text or "").strip() if t_el is not None else ""
-                          id_el = entry.find(f"{ATOM_NS}id")
-                          raw_id = (id_el.text or "").strip() if id_el is not None else ""
-                          clean_id = raw_id.replace("urn:uuid:", "").replace("urn:drive:file:", "").replace("urn:drive:folder:", "")
-
-                          sub_link = None
-                          acq_link = None
-                          for link in entry.findall(f"{ATOM_NS}link"):
-                              rel = (link.attrib.get("rel") or "").strip()
-                              href = (link.attrib.get("href") or "").strip()
-                              if rel == "subsection":
-                                  sub_link = href
-                              elif rel == "http://opds-spec.org/acquisition":
-                                  acq_link = href
-
-                          if sub_link:
-                              fid = extract_id_from_href(sub_link, clean_id)
-                              items.append({"id": fid, "name": entry_title, "type": "folder"})
-                          elif acq_link:
-                              fid = extract_id_from_href(acq_link, clean_id)
-                              ext = ".epub"
-                              for candidate in ALLOWED_EXT:
-                                  if entry_title.lower().endswith(candidate):
-                                      ext = ""
-                                      break
-                              items.append({"id": fid, "name": entry_title + ext, "type": "file"})
-                      return feed_title, items
-
-              raise RuntimeError(f"Resposta inválida do Apps Script para folderId={folder_id}: {raw[:200]!r}")
-
-          def build_feed(feed_id: str, title: str, entries_xml: list[str]) -> str:
-              xml_text = (
+          def build_feed(feed_id: str, title: str, entries: list[str]) -> str:
+              return (
                   '<?xml version="1.0" encoding="utf-8"?>\n'
                   '<feed xmlns="http://www.w3.org/2005/Atom">\n'
-                  f"  <id>{sax.escape(feed_id)}</id>\n"
-                  f"  <title>{sax.escape(ascii_title(title))}</title>\n"
+                  f"  <id>{escape_xml(feed_id)}</id>\n"
+                  f"  <title>{escape_xml(title)}</title>\n"
                   f"  <updated>{now_iso}</updated>\n"
-                  + "\n".join(entries_xml)
+                  + "\n".join(entries)
                   + "\n</feed>\n"
               )
-              ET.fromstring(xml_text.encode("utf-8"))
-              return xml_text
 
-          def files_to_entries(files: list[dict]) -> list[str]:
-              out = []
+          os.makedirs("dist/drive_assets", exist_ok=True)
+          manifest = []
+
+          root_files = list_folder_files(root_id)
+          mec_files = list_folder_files(mec_id)
+
+          def prepare_entries(files: list[dict], prefix: str) -> list[str]:
+              entries = []
               for item in files:
-                  raw_id = str(item.get("id", ""))
-                  iid = urllib.parse.quote(raw_id, safe="")
-                  orig = str(item.get("name", ""))
-                  title = sax.escape(ascii_title(orig, strip_ext=True))
-                  mime = sax.escape(guess_mime(orig))
-                  dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
-                  out.append(
+                  fid = item["id"]
+                  orig_name = item["name"]
+                  base, ext = os.path.splitext(orig_name)
+                  clean_title = re.sub(r"\s+", " ", unidecode(base)).strip() or orig_name
+                  asset_name = f"{prefix}-{slug_asset_name(fid, orig_name)}"
+                  data = download_file_bytes(fid)
+                  out_path = os.path.join("dist/drive_assets", asset_name)
+                  with open(out_path, "wb") as fp:
+                      fp.write(data)
+                  manifest.append(out_path)
+
+                  dl_url = f"https://github.com/{repo_slug}/releases/download/{release_tag}/{urllib.parse.quote(asset_name)}"
+                  mime = guess_mime(orig_name)
+                  entries.append(
                       "  <entry>\n"
-                      f"    <title>{title}</title>\n"
-                      f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
+                      f"    <title>{escape_xml(clean_title)}</title>\n"
+                      f"    <id>urn:uuid:{escape_xml(fid)}</id>\n"
                       f"    <updated>{now_iso}</updated>\n"
-                      f'    <link rel="http://opds-spec.org/acquisition" href="{dl_url}" type="{mime}"/>\n'
+                      f'    <link rel="http://opds-spec.org/acquisition" href="{escape_xml(dl_url)}" type="{mime}" length="{len(data)}"/>\n'
                       "  </entry>"
                   )
-              return out
+              return entries
 
-          root_title, root_items = fetch_folder_items(root_id)
-          mec_title, mec_items = fetch_folder_items(mec_id)
+          root_entries = prepare_entries(root_files, "drv")
+          mec_entries = prepare_entries(mec_files, "mec")
 
-          root_files = sorted(
-              [i for i in root_items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
-              key=lambda x: str(x.get("name", "")).lower(),
-          )
-          mec_files = sorted(
-              [i for i in mec_items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
-              key=lambda x: str(x.get("name", "")).lower(),
-          )
-
-          print(f"Total raiz: {len(root_files)} | Total MEC Livros: {len(mec_files)}")
-
-          gist_files = {
-              "opds_drive.xml": {"content": build_feed("urn:opds:google-drive:gist", root_title, files_to_entries(root_files))},
-              "opds_mec_livros.xml": {"content": build_feed("urn:opds:mec-livros:gist", mec_title, files_to_entries(mec_files))},
+          os.makedirs("dist/feeds", exist_ok=True)
+          feeds = {
+              "opds_drive.xml": build_feed("urn:opds:google-drive:release", "Google Drive", root_entries),
+              "opds_mec_livros.xml": build_feed("urn:opds:mec-livros:release", "MEC Livros", mec_entries),
           }
 
-          parts = [root_files[i:i + CHUNK_SIZE] for i in range(0, len(root_files), CHUNK_SIZE)] or [[]]
+          parts = [root_entries[i:i + CHUNK_SIZE] for i in range(0, len(root_entries), CHUNK_SIZE)] or [[]]
           for idx, part in enumerate(parts, start=1):
-              fname = f"opds_drive_parte_{idx}.xml"
-              gist_files[fname] = {
-                  "content": build_feed(f"urn:opds:google-drive:parte:{idx}", f"{root_title} ({idx})", files_to_entries(part))
-              }
-              print(f"  {fname}: {len(part)} livros")
+              feeds[f"opds_drive_parte_{idx}.xml"] = build_feed(
+                  f"urn:opds:google-drive:parte:{idx}",
+                  f"Google Drive ({idx})",
+                  part,
+              )
 
-          patch_body = json.dumps({"files": gist_files}).encode("utf-8")
-          patch_req = urllib.request.Request(
+          for fname, content in feeds.items():
+              with open(os.path.join("dist/feeds", fname), "w", encoding="utf-8") as fp:
+                  fp.write(content)
+
+          with open("dist/assets_manifest.json", "w", encoding="utf-8") as fp:
+              json.dump(manifest, fp)
+
+          print(f"Raiz: {len(root_entries)} livros | MEC: {len(mec_entries)} livros | Partes: {len(parts)}")
+          PY
+
+      - name: Publish or update GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: EngPedroCarvalho/mec-xteink-sync
+          RELEASE_TAG: drive-livros
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" --repo "$REPO_SLUG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --repo "$REPO_SLUG" \
+              --title "Google Drive - Livros OPDS" \
+              --notes "Assets automaticos dos livros do Google Drive para o CrossPoint OPDS."
+          fi
+          shopt -s nullglob
+          assets=(dist/drive_assets/*)
+          if [ "${#assets[@]}" -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$REPO_SLUG" --clobber
+          fi
+
+      - name: Update Gist opds feeds
+        env:
+          GIST_ID2: ${{ secrets.GIST_ID2 }}
+          GIST_TOKEN2: ${{ secrets.GIST_TOKEN2 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import glob
+          import json
+          import os
+          import requests
+
+          gist_id = os.environ["GIST_ID2"].strip()
+          token = os.environ["GIST_TOKEN2"].strip()
+          files_payload = {}
+
+          for path in sorted(glob.glob("dist/feeds/*.xml")):
+              name = os.path.basename(path)
+              with open(path, "r", encoding="utf-8") as fp:
+                  files_payload[name] = {"content": fp.read()}
+
+          resp = requests.patch(
               f"https://api.github.com/gists/{gist_id}",
-              data=patch_body,
-              method="PATCH",
               headers={
-                  "Authorization": f"Bearer {gist_token}",
+                  "Authorization": f"Bearer {token}",
                   "Accept": "application/vnd.github+json",
-                  "Content-Type": "application/json",
-                  "User-Agent": "CrossPoint-OPDS-Sync/1.0",
+                  "User-Agent": "crosspoint-opds-drive-release",
               },
+              json={"files": files_payload},
+              timeout=60,
           )
-          with urllib.request.urlopen(patch_req, timeout=30) as r:
-              if r.status not in (200, 201):
-                  raise RuntimeError(f"Falha ao atualizar Gist: HTTP {r.status}")
-
-          print("Gist atualizado com sucesso.")
-          EOF
+          resp.raise_for_status()
+          print("Gist atualizado com feeds apontando para GitHub Release:", sorted(files_payload.keys()))
+          PY
