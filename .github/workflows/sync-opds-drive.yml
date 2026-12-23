@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build clean OPDS XMLs and update Gist
+      - name: Build OPDS XMLs (MEC Livros format) and update Gist
         env:
           APPS_SCRIPT_EXEC_URL: ${{ secrets.APPS_SCRIPT_EXEC_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -30,9 +30,11 @@ jobs:
           GIST_TOKEN2: ${{ secrets.GIST_TOKEN2 }}
         run: |
           python3 - <<'EOF'
+          import datetime as dt
           import json
           import os
           import re
+          import unicodedata
           import urllib.parse
           import urllib.request
           import xml.etree.ElementTree as ET
@@ -46,6 +48,7 @@ jobs:
           gist_token = os.environ["GIST_TOKEN2"].strip()
 
           ALLOWED_EXT = (".epub", ".txt", ".pdf", ".mobi")
+          now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
           def fetch_folder_json(folder_id: str) -> dict:
               query = urllib.parse.urlencode({
@@ -67,9 +70,16 @@ jobs:
                   raise RuntimeError(f"Resposta não-JSON para folderId={folder_id}: {raw[:200]!r}")
               return json.loads(raw)
 
-          def clean_title(name: str) -> str:
-              # Remove caracteres de controle que quebram parsers XML simples
-              return re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", str(name)).strip()
+          def ascii_title(name: str, strip_ext: bool = False) -> str:
+              s = str(name)
+              if strip_ext:
+                  for ext in ALLOWED_EXT:
+                      if s.lower().endswith(ext):
+                          s = s[:-len(ext)]
+                          break
+              s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+              s = re.sub(r"\s+", " ", s).strip()
+              return s
 
           def guess_mime(name: str) -> str:
               low = name.lower()
@@ -79,18 +89,18 @@ jobs:
                   return "application/pdf"
               if low.endswith(".mobi"):
                   return "application/x-mobipocket-ebook"
-              return "text/plain; charset=utf-8"
+              return "text/plain"
 
-          def build_minimal_feed(feed_id: str, title: str, entries_xml: list[str]) -> str:
+          def build_feed(feed_id: str, title: str, entries_xml: list[str]) -> str:
               xml_text = (
-                  '<?xml version="1.0" encoding="UTF-8"?>\n'
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
                   '<feed xmlns="http://www.w3.org/2005/Atom">\n'
-                  f'  <id>urn:uuid:{sax.escape(feed_id)}</id>\n'
-                  f'  <title>{sax.escape(clean_title(title))}</title>\n'
+                  f"  <id>{sax.escape(feed_id)}</id>\n"
+                  f"  <title>{sax.escape(ascii_title(title))}</title>\n"
+                  f"  <updated>{now_iso}</updated>\n"
                   + "\n".join(entries_xml)
                   + "\n</feed>\n"
               )
-              # Valida sintaxe XML antes de enviar ao Gist
               ET.fromstring(xml_text.encode("utf-8"))
               return xml_text
 
@@ -111,30 +121,33 @@ jobs:
 
               for f in folders:
                   fid = str(f.get("id", ""))
-                  fname = clean_title(f.get("name", ""))
+                  fname = ascii_title(f.get("name", ""))
                   dir_names.append(fname)
                   if fid == mec_id and mec_raw_url:
                       entries.append(
                           "  <entry>\n"
                           f"    <title>{sax.escape(fname)}</title>\n"
                           f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
-                          f'    <link rel="subsection" type="application/atom+xml;profile=opds-catalog;kind=acquisition" href="{sax.escape(mec_raw_url)}" />\n'
+                          f"    <updated>{now_iso}</updated>\n"
+                          f'    <link rel="subsection" href="{sax.escape(mec_raw_url)}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>\n'
                           "  </entry>"
                       )
 
               for item in files:
                   raw_id = str(item.get("id", ""))
                   iid = urllib.parse.quote(raw_id, safe="")
-                  fname = clean_title(item.get("name", ""))
-                  file_names.append(fname)
-                  mime = sax.escape(guess_mime(fname))
+                  orig_name = str(item.get("name", ""))
+                  clean_name = ascii_title(orig_name, strip_ext=True)
+                  file_names.append(clean_name)
+                  mime = sax.escape(guess_mime(orig_name))
                   dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
 
                   entries.append(
                       "  <entry>\n"
-                      f"    <title>{sax.escape(fname)}</title>\n"
+                      f"    <title>{sax.escape(clean_name)}</title>\n"
                       f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
-                      f'    <link rel="http://opds-spec.org/acquisition" type="{mime}" href="{dl_url}" />\n'
+                      f"    <updated>{now_iso}</updated>\n"
+                      f'    <link rel="http://opds-spec.org/acquisition" href="{dl_url}" type="{mime}"/>\n'
                       "  </entry>"
                   )
 
@@ -169,8 +182,8 @@ jobs:
           for f in mec_files:
               print(f"  [FILE] {f}")
 
-          drive_xml = build_minimal_feed(root_id, root_payload.get("folder", "Livros"), root_entries)
-          mec_xml = build_minimal_feed(mec_id, mec_payload.get("folder", "MEC Livros"), mec_entries)
+          drive_xml = build_feed("urn:opds:google-drive:gist", root_payload.get("folder", "Livros"), root_entries)
+          mec_xml = build_feed("urn:opds:mec-livros:gist", mec_payload.get("folder", "MEC Livros"), mec_entries)
 
           patch_body = json.dumps({
               "files": {
@@ -194,5 +207,5 @@ jobs:
               if r.status not in (200, 201):
                   raise RuntimeError(f"Falha ao atualizar Gist: HTTP {r.status}")
 
-          print("Gist atualizado e validado com sucesso.")
+          print("Gist atualizado com sucesso no formato MEC Livros.")
           EOF
