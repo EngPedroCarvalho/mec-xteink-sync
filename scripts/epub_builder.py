@@ -31,7 +31,7 @@ def _ensure_xhtml_bytes(raw: bytes, media_type: str, fallback_title: str) -> byt
             '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
             '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
             '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="pt">\n'
-            "<head><meta charset=\"utf-8\"/><title>"
+            '<head><meta charset="utf-8"/><title>'
             f"{html.escape(fallback_title)}</title></head>\n"
             f"<body>{body_html}</body>\n</html>\n"
         ).encode("utf-8")
@@ -44,7 +44,6 @@ def _ensure_xhtml_bytes(raw: bytes, media_type: str, fallback_title: str) -> byt
         if not inner:
             inner = f"<p>{html.escape(fallback_title)}</p>"
 
-    # Corrige tags auto-fechadas comuns de HTML5 (ex.: <br>, <hr>, <img>) para XHTML válido
     inner = re.sub(r"<(br|hr)(\s[^>]*)?>", r"<\1\2/>", inner, flags=re.IGNORECASE)
     inner = re.sub(r"(<img\b[^>]*?)(?<!/)>", r"\1/>", inner, flags=re.IGNORECASE)
 
@@ -91,6 +90,28 @@ def _guess_media_type(href: str, declared: str | None) -> str:
     return mapping.get(ext, "application/octet-stream")
 
 
+def _detect_image_ext_and_mime(cover_bytes: bytes, declared_mime: str | None = None) -> tuple[str, str]:
+    dm = (declared_mime or "").split(";", 1)[0].strip().lower()
+    if cover_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if cover_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if cover_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    if cover_bytes.startswith(b"RIFF") and cover_bytes[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+
+    if dm in {"image/jpeg", "image/jpg"}:
+        return ".jpg", "image/jpeg"
+    if dm == "image/png":
+        return ".png", "image/png"
+    if dm == "image/gif":
+        return ".gif", "image/gif"
+    if dm == "image/webp":
+        return ".webp", "image/webp"
+    return ".jpg", "image/jpeg"
+
+
 def write_epub(
     epub_path: Path,
     title: str,
@@ -98,16 +119,52 @@ def write_epub(
     spine_items: list[tuple[str, str, str]],
     resource_items: list[tuple[str, str, str]],
     toc_entries: list[tuple[str, str]],
+    author: str | None = None,
+    publisher: str | None = None,
+    published_year: str | None = None,
+    cover_bytes: bytes | None = None,
+    cover_mime: str | None = None,
 ) -> None:
     epub_path.parent.mkdir(parents=True, exist_ok=True)
     book_uuid = f"urn:uuid:{uuid.uuid4()}"
     safe_title = html.escape((title or "Livro MEC").strip())
+    clean_author = (author or "").strip()
+    clean_publisher = (publisher or "").strip()
+    clean_year = (published_year or "").strip()
 
     normalized_files: dict[str, bytes] = {}
     for k, v in files_in_oebps.items():
         ck = _clean_href(k)
         if ck:
             normalized_files[ck] = v
+
+    cover_item_id: str | None = None
+    cover_page_id: str | None = None
+    cover_page_href: str | None = None
+
+    if cover_bytes:
+        cover_ext, cover_mt = _detect_image_ext_and_mime(cover_bytes, cover_mime)
+        cover_href = f"images/cover{cover_ext}"
+        normalized_files[cover_href] = cover_bytes
+        cover_item_id = "cover-image"
+
+        cover_page_href = "cover.xhtml"
+        cover_page_id = "cover-page"
+        cover_xhtml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
+            '"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="pt">\n'
+            "<head>\n"
+            '  <meta http-equiv="Content-Type" content="application/xhtml+xml; charset=utf-8"/>\n'
+            f"  <title>Capa - {safe_title}</title>\n"
+            "</head>\n"
+            '<body style="margin:0;padding:0;text-align:center;">\n'
+            f'  <div><img src="{html.escape(cover_href)}" alt="{safe_title}" style="max-width:100%;max-height:100%;"/></div>\n'
+            "</body>\n"
+            "</html>\n"
+        ).encode("utf-8")
+        normalized_files[cover_page_href] = cover_xhtml
 
     manifest_entries: list[tuple[str, str, str]] = []
     spine_ids: list[str] = []
@@ -125,6 +182,14 @@ def write_epub(
         used_ids.add(cand)
         return cand
 
+    if cover_item_id and cover_page_id and cover_page_href:
+        cover_img_href = next(k for k in normalized_files if k.startswith("images/cover."))
+        used_ids.add(cover_item_id)
+        used_ids.add(cover_page_id)
+        manifest_entries.append((cover_item_id, cover_img_href, _guess_media_type(cover_img_href, cover_mime)))
+        manifest_entries.append((cover_page_id, cover_page_href, "application/xhtml+xml"))
+        spine_ids.append(cover_page_id)
+
     for idx, (item_id, href, media_type) in enumerate(spine_items):
         chref = _clean_href(href)
         if not chref or chref not in normalized_files:
@@ -136,7 +201,6 @@ def write_epub(
         manifest_entries.append((mid, chref, mt))
         spine_ids.append(mid)
 
-    # Garante que todo ficheiro presente em normalized_files entre no manifest
     known_hrefs = {href for _, href, _ in manifest_entries}
     for idx, (res_id, href, media_type) in enumerate(resource_items):
         chref = _clean_href(href)
@@ -154,7 +218,6 @@ def write_epub(
             manifest_entries.append((mid, chref, mt))
             known_hrefs.add(chref)
 
-    # Se por algum motivo o spine ficou vazio mas há itens XHTML, popula o spine
     if not spine_ids:
         for mid, chref, mt in manifest_entries:
             if "html" in mt or "xml" in mt:
@@ -167,6 +230,9 @@ def write_epub(
     spine_xml = "\n".join(f'    <itemref idref="{sid}"/>' for sid in spine_ids)
 
     valid_toc = []
+    if cover_page_href:
+        valid_toc.append(("Capa", cover_page_href))
+
     for idx, (label, href) in enumerate(toc_entries):
         chref = _clean_href(href)
         if chref and chref in normalized_files:
@@ -202,14 +268,26 @@ def write_epub(
         + "\n  </navMap>\n</ncx>\n"
     )
 
+    metadata_lines = [
+        f"    <dc:title>{safe_title}</dc:title>",
+        f'    <dc:identifier id="BookId">{book_uuid}</dc:identifier>',
+        "    <dc:language>pt</dc:language>",
+    ]
+    if clean_author:
+        metadata_lines.append(f'    <dc:creator opf:role="aut">{html.escape(clean_author)}</dc:creator>')
+    if clean_publisher:
+        metadata_lines.append(f"    <dc:publisher>{html.escape(clean_publisher)}</dc:publisher>")
+    if clean_year:
+        metadata_lines.append(f"    <dc:date>{html.escape(clean_year)}</dc:date>")
+    if cover_item_id:
+        metadata_lines.append(f'    <meta name="cover" content="{cover_item_id}"/>')
+
     content_opf = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<?xml version="1.0" encoding="utf-8"?>\n'
         '<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="2.0">\n'
         '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">\n'
-        f"    <dc:title>{safe_title}</dc:title>\n"
-        f'    <dc:identifier id="BookId">{book_uuid}</dc:identifier>\n'
-        "    <dc:language>pt</dc:language>\n"
-        "  </metadata>\n"
+        + "\n".join(metadata_lines)
+        + "\n  </metadata>\n"
         "  <manifest>\n"
         '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>\n'
         f"{manifest_xml}\n"
@@ -221,7 +299,7 @@ def write_epub(
     )
 
     container_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<?xml version="1.0" encoding="utf-8"?>\n'
         '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
         "  <rootfiles>\n"
         '    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>\n'
@@ -230,7 +308,6 @@ def write_epub(
     )
 
     with zipfile.ZipFile(epub_path, "w") as zf:
-        # mimetype deve ser o primeiro ficheiro e sem compressão (STORED)
         zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
         zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/toc.ncx", toc_ncx.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
