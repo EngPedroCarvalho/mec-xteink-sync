@@ -26,8 +26,8 @@ jobs:
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
           DRIVE_ROOT_FOLDER_ID: ${{ secrets.DRIVE_ROOT_FOLDER_ID }}
           DRIVE_MEC_FOLDER_ID: ${{ secrets.DRIVE_MEC_FOLDER_ID }}
-          GIST_ID: ${{ secrets.GIST_ID }}
-          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID2: ${{ secrets.GIST_ID2 }}
+          GIST_TOKEN2: ${{ secrets.GIST_TOKEN2 }}
         run: |
           python3 - <<'EOF'
           import json
@@ -40,8 +40,8 @@ jobs:
           token = os.environ["APPS_SCRIPT_TOKEN"].strip()
           root_id = os.environ["DRIVE_ROOT_FOLDER_ID"].strip()
           mec_id = os.environ.get("DRIVE_MEC_FOLDER_ID", "1omkJpZ3DOW3WhzPDpwU5DU3vNh6TBRPx").strip()
-          gist_id = os.environ["GIST_ID"].strip()
-          gist_token = os.environ["GIST_TOKEN"].strip()
+          gist_id = os.environ["GIST_ID2"].strip()
+          gist_token = os.environ["GIST_TOKEN2"].strip()
 
           ALLOWED_EXT = (".epub", ".txt", ".pdf", ".mobi")
 
@@ -156,7 +156,6 @@ jobs:
                   sz = f.get("size", "")
                   print(f"  [FILE] {f.get('name', '')}" + (f" ({sz})" if sz else ""))
 
-          # Busca Gist para descobrir o login do dono e montar URLs raw estáveis
           gist_req = urllib.request.Request(
               f"https://api.github.com/gists/{gist_id}",
               headers={
