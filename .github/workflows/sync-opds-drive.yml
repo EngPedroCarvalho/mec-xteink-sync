@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build OPDS XMLs (MEC Livros format) and update Gist
+      - name: Build OPDS XMLs (JSON or XML source) and update Gist
         env:
           APPS_SCRIPT_EXEC_URL: ${{ secrets.APPS_SCRIPT_EXEC_URL }}
           APPS_SCRIPT_TOKEN: ${{ secrets.APPS_SCRIPT_TOKEN }}
@@ -48,27 +48,9 @@ jobs:
           gist_token = os.environ["GIST_TOKEN2"].strip()
 
           ALLOWED_EXT = (".epub", ".txt", ".pdf", ".mobi")
+          MAX_ENTRIES = 15
           now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-          def fetch_folder_json(folder_id: str) -> dict:
-              query = urllib.parse.urlencode({
-                  "action": "list",
-                  "token": token,
-                  "folderId": folder_id,
-              })
-              url = f"{base_url}?{query}"
-              req = urllib.request.Request(
-                  url,
-                  headers={
-                      "User-Agent": "CrossPoint-OPDS-Sync/1.0",
-                      "Accept": "application/json,text/plain,*/*",
-                  },
-              )
-              with urllib.request.urlopen(req, timeout=45) as resp:
-                  raw = resp.read().decode("utf-8", errors="replace").strip()
-              if not (raw.startswith("{") or raw.startswith("[")):
-                  raise RuntimeError(f"Resposta não-JSON para folderId={folder_id}: {raw[:200]!r}")
-              return json.loads(raw)
+          ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
           def ascii_title(name: str, strip_ext: bool = False) -> str:
               s = str(name)
@@ -78,8 +60,7 @@ jobs:
                           s = s[:-len(ext)]
                           break
               s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
-              s = re.sub(r"\s+", " ", s).strip()
-              return s
+              return re.sub(r"\s+", " ", s).strip()
 
           def guess_mime(name: str) -> str:
               low = name.lower()
@@ -90,6 +71,72 @@ jobs:
               if low.endswith(".mobi"):
                   return "application/x-mobipocket-ebook"
               return "text/plain"
+
+          def extract_id_from_href(href: str, fallback: str) -> str:
+              parsed = urllib.parse.urlparse(href)
+              qs = urllib.parse.parse_qs(parsed.query)
+              for key in ("id", "folderId", "fileId"):
+                  if key in qs and qs[key]:
+                      return qs[key][0]
+              return fallback
+
+          def fetch_folder_items(folder_id: str) -> tuple[str, list[dict]]:
+              for action in ("list", "opds"):
+                  query = urllib.parse.urlencode({
+                      "action": action,
+                      "token": token,
+                      "folderId": folder_id,
+                  })
+                  req = urllib.request.Request(
+                      f"{base_url}?{query}",
+                      headers={
+                          "User-Agent": "CrossPoint-OPDS-Sync/1.0",
+                          "Accept": "application/json, application/atom+xml, text/xml, */*",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=45) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace").strip()
+
+                  if raw.startswith("{") or raw.startswith("["):
+                      payload = json.loads(raw)
+                      return str(payload.get("folder", folder_id)), list(payload.get("items", []))
+
+                  if "<feed" in raw and "<error>" not in raw:
+                      root = ET.fromstring(raw.encode("utf-8"))
+                      title_el = root.find(f"{ATOM_NS}title")
+                      feed_title = (title_el.text or folder_id).strip() if title_el is not None else folder_id
+                      items = []
+                      for entry in root.findall(f"{ATOM_NS}entry"):
+                          t_el = entry.find(f"{ATOM_NS}title")
+                          entry_title = (t_el.text or "").strip() if t_el is not None else ""
+                          id_el = entry.find(f"{ATOM_NS}id")
+                          raw_id = (id_el.text or "").strip() if id_el is not None else ""
+                          clean_id = raw_id.replace("urn:uuid:", "").replace("urn:drive:file:", "").replace("urn:drive:folder:", "")
+
+                          sub_link = None
+                          acq_link = None
+                          for link in entry.findall(f"{ATOM_NS}link"):
+                              rel = (link.attrib.get("rel") or "").strip()
+                              href = (link.attrib.get("href") or "").strip()
+                              if rel == "subsection":
+                                  sub_link = href
+                              elif rel == "http://opds-spec.org/acquisition":
+                                  acq_link = href
+
+                          if sub_link:
+                              fid = extract_id_from_href(sub_link, clean_id)
+                              items.append({"id": fid, "name": entry_title, "type": "folder"})
+                          elif acq_link:
+                              fid = extract_id_from_href(acq_link, clean_id)
+                              ext = ".epub"
+                              for candidate in ALLOWED_EXT:
+                                  if entry_title.lower().endswith(candidate):
+                                      ext = ""
+                                      break
+                              items.append({"id": fid, "name": entry_title + ext, "type": "file"})
+                      return feed_title, items
+
+              raise RuntimeError(f"Resposta inválida do Apps Script para folderId={folder_id}: {raw[:200]!r}")
 
           def build_feed(feed_id: str, title: str, entries_xml: list[str]) -> str:
               xml_text = (
@@ -104,86 +151,48 @@ jobs:
               ET.fromstring(xml_text.encode("utf-8"))
               return xml_text
 
-          def build_entries(payload: dict, mec_raw_url: str | None = None) -> tuple[list[str], list[str], list[str]]:
-              items = payload.get("items", [])
-              folders = [i for i in items if i.get("type") == "folder"]
-              files = [
-                  i for i in items
-                  if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)
-              ]
-
-              folders.sort(key=lambda x: str(x.get("name", "")).lower())
-              files.sort(key=lambda x: str(x.get("name", "")).lower())
-
-              entries = []
-              dir_names = []
-              file_names = []
-
-              for f in folders:
-                  fid = str(f.get("id", ""))
-                  fname = ascii_title(f.get("name", ""))
-                  dir_names.append(fname)
-                  if fid == mec_id and mec_raw_url:
-                      entries.append(
-                          "  <entry>\n"
-                          f"    <title>{sax.escape(fname)}</title>\n"
-                          f"    <id>urn:uuid:{sax.escape(fid)}</id>\n"
-                          f"    <updated>{now_iso}</updated>\n"
-                          f'    <link rel="subsection" href="{sax.escape(mec_raw_url)}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>\n'
-                          "  </entry>"
-                      )
-
+          def to_entries(files: list[dict]) -> list[str]:
+              out = []
               for item in files:
                   raw_id = str(item.get("id", ""))
                   iid = urllib.parse.quote(raw_id, safe="")
-                  orig_name = str(item.get("name", ""))
-                  clean_name = ascii_title(orig_name, strip_ext=True)
-                  file_names.append(clean_name)
-                  mime = sax.escape(guess_mime(orig_name))
+                  orig = str(item.get("name", ""))
+                  title = sax.escape(ascii_title(orig, strip_ext=True))
+                  mime = sax.escape(guess_mime(orig))
                   dl_url = sax.escape(f"https://drive.google.com/uc?export=download&id={iid}")
-
-                  entries.append(
+                  out.append(
                       "  <entry>\n"
-                      f"    <title>{sax.escape(clean_name)}</title>\n"
+                      f"    <title>{title}</title>\n"
                       f"    <id>urn:uuid:{sax.escape(raw_id)}</id>\n"
                       f"    <updated>{now_iso}</updated>\n"
                       f'    <link rel="http://opds-spec.org/acquisition" href="{dl_url}" type="{mime}"/>\n'
                       "  </entry>"
                   )
+              return out
 
-              return entries, dir_names, file_names
+          root_title, root_items = fetch_folder_items(root_id)
+          mec_title, mec_items = fetch_folder_items(mec_id)
 
-          gist_req = urllib.request.Request(
-              f"https://api.github.com/gists/{gist_id}",
-              headers={
-                  "Authorization": f"Bearer {gist_token}",
-                  "Accept": "application/vnd.github+json",
-                  "User-Agent": "CrossPoint-OPDS-Sync/1.0",
-              },
-          )
-          with urllib.request.urlopen(gist_req, timeout=30) as r:
-              gist_info = json.loads(r.read().decode("utf-8"))
-          owner = gist_info.get("owner", {}).get("login", "EngPedroCarvalho")
-          mec_raw = f"https://gist.githubusercontent.com/{owner}/{gist_id}/raw/opds_mec_livros.xml"
+          root_files = sorted(
+              [i for i in root_items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
+              key=lambda x: str(x.get("name", "")).lower(),
+          )[:MAX_ENTRIES]
 
-          root_payload = fetch_folder_json(root_id)
-          mec_payload = fetch_folder_json(mec_id)
+          mec_files = sorted(
+              [i for i in mec_items if i.get("type") == "file" and str(i.get("name", "")).lower().endswith(ALLOWED_EXT)],
+              key=lambda x: str(x.get("name", "")).lower(),
+          )[:MAX_ENTRIES]
 
-          root_entries, root_dirs, root_files = build_entries(root_payload, mec_raw_url=mec_raw)
-          mec_entries, mec_dirs, mec_files = build_entries(mec_payload, mec_raw_url=None)
-
-          print(f"=== Livros (raiz): {len(root_dirs)} pastas, {len(root_files)} livros ===")
-          for d in root_dirs:
-              print(f"  [DIR] {d}")
+          print(f"=== {root_title}: {len(root_files)} livros (limite {MAX_ENTRIES}) ===")
           for f in root_files:
-              print(f"  [FILE] {f}")
+              print(f"  [FILE] {f.get('name', '')}")
 
-          print(f"=== MEC Livros: {len(mec_dirs)} pastas, {len(mec_files)} livros ===")
+          print(f"=== {mec_title}: {len(mec_files)} livros (limite {MAX_ENTRIES}) ===")
           for f in mec_files:
-              print(f"  [FILE] {f}")
+              print(f"  [FILE] {f.get('name', '')}")
 
-          drive_xml = build_feed("urn:opds:google-drive:gist", root_payload.get("folder", "Livros"), root_entries)
-          mec_xml = build_feed("urn:opds:mec-livros:gist", mec_payload.get("folder", "MEC Livros"), mec_entries)
+          drive_xml = build_feed("urn:opds:google-drive:gist", root_title, to_entries(root_files))
+          mec_xml = build_feed("urn:opds:mec-livros:gist", mec_title, to_entries(mec_files))
 
           patch_body = json.dumps({
               "files": {
@@ -207,5 +216,5 @@ jobs:
               if r.status not in (200, 201):
                   raise RuntimeError(f"Falha ao atualizar Gist: HTTP {r.status}")
 
-          print("Gist atualizado com sucesso no formato MEC Livros.")
+          print("Gist atualizado com sucesso.")
           EOF
