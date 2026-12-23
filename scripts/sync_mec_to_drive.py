@@ -6,9 +6,9 @@ from urllib.parse import quote, urljoin
 import requests
 from epub_builder import write_epub
 from drive_manager import (
+    book_exists_in_folder,
     get_drive_service,
-    move_epubs_to_books_folder,
-    upload_epub_to_mec_folder,
+    upload_epub_to_folder,
 )
 
 CANDIDATE_RENTAL_PATHS = [
@@ -261,7 +261,6 @@ def download_resource(
 def main() -> None:
     base_url = resolve_base_url()
     token = (os.environ.get("MEC_AUTH_TOKEN") or "").strip()
-    mec_folder_id = os.environ["GDRIVE_MEC_FOLDER_ID"].strip()
     books_folder_id = os.environ["GDRIVE_BOOKS_FOLDER_ID"].strip()
     forced_book_id = (os.environ.get("MEC_BOOK_ID") or "").strip()
 
@@ -276,8 +275,7 @@ def main() -> None:
         rental = fetch_active_rental(base_url, token)
 
     if not rental:
-        moved = move_epubs_to_books_folder(drive_service, mec_folder_id, books_folder_id, keep_book_id=None)
-        print(f"Sem empréstimo ativo/válido detectado. Arquivos movidos de 'MEC Livros' para 'Livros': {moved}")
+        print("Sem empréstimo ativo/válido detectado. Nenhum livro novo salvo na pasta 'Livros'.")
         return
 
     book_id = extract_book_id(rental)
@@ -287,19 +285,9 @@ def main() -> None:
     if not book_id:
         raise RuntimeError("Não foi possível identificar o ID do livro no empréstimo ativo.")
 
-    moved = move_epubs_to_books_folder(drive_service, mec_folder_id, books_folder_id, keep_book_id=book_id)
-    if moved:
-        print(f"Livros anteriores movidos de 'MEC Livros' para 'Livros': {moved}")
-
-    existing = drive_service.files().list(
-        q=f"'{mec_folder_id}' in parents and mimeType = 'application/epub+zip' and trashed = false",
-        fields="files(id, name, appProperties)",
-    ).execute()
-    for item in existing.get("files", []):
-        props = item.get("appProperties") or {}
-        if props.get("mec_book_id") == book_id:
-            print(f"Livro '{title}' (book_id={book_id}) já está em 'MEC Livros'. Nada novo a baixar.")
-            return
+    if book_exists_in_folder(drive_service, books_folder_id, book_id):
+        print(f"Livro '{title}' (book_id={book_id}) já está salvo na pasta 'Livros'. Nada novo a baixar.")
+        return
 
     print(f"Gerando EPUB para empréstimo ativo: {title} (book_id={book_id})")
     manifest = fetch_manifest(base_url, token, book_id)
@@ -360,8 +348,8 @@ def main() -> None:
     epub_path = Path("build") / f"{safe_filename}.epub"
     write_epub(epub_path, title, files_in_oebps, spine_items, resource_items, toc_entries)
 
-    file_id = upload_epub_to_mec_folder(drive_service, epub_path, mec_folder_id, book_id)
-    print(f"EPUB salvo em 'MEC Livros' (file_id={file_id}).")
+    file_id = upload_epub_to_folder(drive_service, epub_path, books_folder_id, book_id)
+    print(f"EPUB salvo diretamente na pasta 'Livros' (file_id={file_id}).")
 
 
 if __name__ == "__main__":
