@@ -158,6 +158,20 @@ def extract_metadata(rental: dict, manifest: dict) -> tuple[str, str, str]:
     return author, publisher, year
 
 
+def _sanitize_filename_part(text: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", str(text or ""))
+    cleaned = "".join(c for c in cleaned if c.isalnum() or c in (" ", "-", "_", ".", ","))
+    return re.sub(r"\s+", " ", cleaned).strip(" .")
+
+
+def build_epub_filename(title: str, author: str, book_id: str) -> str:
+    safe_title = _sanitize_filename_part(title) or f"book_{book_id}"
+    safe_author = _sanitize_filename_part(author)
+    if safe_author:
+        return f"{safe_title} - {safe_author}.epub"
+    return f"{safe_title}.epub"
+
+
 def extract_webpub_id(manifest: dict) -> str:
     links = manifest.get("links")
     if isinstance(links, list):
@@ -334,7 +348,6 @@ def fetch_cover_bytes(
     resources: list[dict],
     files_in_oebps: dict[str, bytes],
 ) -> tuple[bytes | None, str | None]:
-    # 1. Procura recurso de capa explícito no manifesto (rel="cover")
     for container in (resources, manifest.get("links") if isinstance(manifest.get("links"), list) else []):
         for item in container:
             if not isinstance(item, dict):
@@ -354,7 +367,6 @@ def fetch_cover_bytes(
                     except Exception as exc:
                         print(f"Aviso: falha ao baixar capa via manifesto ({href}): {exc}")
 
-    # 2. Procura URL de capa nos campos do empréstimo / livro
     book_block = rental.get("book") if isinstance(rental.get("book"), dict) else {}
     for src in (rental, book_block, manifest):
         if not isinstance(src, dict):
@@ -367,7 +379,6 @@ def fetch_cover_bytes(
                 except Exception as exc:
                     print(f"Aviso: falha ao baixar capa via campo '{key}': {exc}")
 
-    # 3. Fallback para primeira imagem já baixada em files_in_oebps
     for href, blob in files_in_oebps.items():
         if href.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
             return blob, None
@@ -476,8 +487,8 @@ def main() -> None:
         first_blob = files_in_oebps.get(spine_items[0][1], b"")
         print(f"Primeiro capítulo ({spine_items[0][1]}): {len(first_blob)} bytes")
 
-    safe_filename = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or f"book_{book_id}"
-    epub_path = Path("build") / f"{safe_filename}.epub"
+    epub_filename = build_epub_filename(title, author, book_id)
+    epub_path = Path("build") / epub_filename
     write_epub(
         epub_path,
         title,
@@ -493,7 +504,7 @@ def main() -> None:
     )
 
     file_id = upload_epub_to_folder(drive_service, epub_path, books_folder_id, book_id)
-    print(f"EPUB salvo diretamente na pasta 'Livros' (file_id={file_id}).")
+    print(f"EPUB '{epub_filename}' salvo diretamente na pasta 'Livros' (file_id={file_id}).")
 
 
 if __name__ == "__main__":
