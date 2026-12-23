@@ -29,6 +29,5 @@ jobs:
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
-          GDRIVE_MEC_FOLDER_ID: ${{ secrets.GDRIVE_MEC_FOLDER_ID }}
           GDRIVE_BOOKS_FOLDER_ID: ${{ secrets.GDRIVE_BOOKS_FOLDER_ID }}
         run: python scripts/sync_mec_to_drive.py
